@@ -3,6 +3,7 @@
 //! Strings returned to C must be freed with `fx_free`.
 
 pub mod agents;
+pub mod converse;
 pub mod engine;
 pub mod freefall;
 pub mod git;
@@ -137,6 +138,24 @@ pub extern "C" fn fx_watch_send(request: *const c_char) -> *mut c_char {
     let agents = v["agents"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let sug = v["suggestion"].as_u64().map(|x| x as u32);
     ret(help::send(agents, v["text"].as_str().unwrap_or(""), sug))
+}
+
+/// Start a conversation: `{ "text": "@codex add a --json flag", "repo": "/path" }`.
+#[no_mangle]
+pub extern "C" fn fx_converse_start(request: *const c_char) -> *mut c_char {
+    let v: Value = serde_json::from_str(&arg(request)).unwrap_or(Value::Null);
+    let repo = v["repo"].as_str().filter(|r| !r.is_empty());
+    ret(converse::start(v["text"].as_str().unwrap_or(""), repo))
+}
+
+#[no_mangle]
+pub extern "C" fn fx_converse_stop(id: u32) {
+    converse::stop(id);
+}
+
+#[no_mangle]
+pub extern "C" fn fx_converse_close(id: u32) {
+    converse::close(id);
 }
 
 #[no_mangle]

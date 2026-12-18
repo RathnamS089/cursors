@@ -897,6 +897,8 @@ static NSInteger ScopeIndex(NSString *s) {
 @property NSTextField *status;
 @property Composer *composer;
 // The panel's settings, all on the composer's rail.
+@property NSStackView *convBox;
+@property NSString *convSig;
 @property PillButton *repoPill, *agentsPill, *fixPill, *talkPill, *watchPill, *screenToggle, *speakToggle;
 @property NSMutableSet<NSString *> *agentsOn;  // ticked agents; only signed-in ones are sent
 @property(copy) NSString *mode;                // fix, talk or watch
@@ -1204,9 +1206,17 @@ static NSView *FlexSpace(void) {
                    trailing:@[ modeSeg, self.screenToggle, self.speakToggle ]];
   // Start in the mode you used last (or `--watch` / `--talk` / `--fix` at launch).
   NSString *start = self.snapshotting ? @"fix" : ([NSUserDefaults.standardUserDefaults stringForKey:@"mode"] ?: @"fix");
-  for (NSString *arg in NSProcessInfo.processInfo.arguments)
+  NSArray *args = NSProcessInfo.processInfo.arguments;
+  for (NSString *arg in args)
     if ([@[ @"--fix", @"--talk", @"--watch" ] containsObject:arg]) start = [arg substringFromIndex:2];
   [self switchMode:start];
+  // `--say "@Codex …"`: start a conversation at launch, as if typed in Watch (for scripts and tests).
+  NSUInteger say = [args indexOfObject:@"--say"];
+  if (say != NSNotFound && say + 1 < args.count && !self.snapshotting) {
+    NSString *text = args[say + 1];
+    [self switchMode:@"watch"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self watchSubmit:text]; });
+  }
 
   self.status = Label(@"", 11, NSFontWeightRegular, 0.8);
   self.status.hidden = YES;
@@ -1506,7 +1516,7 @@ static NSView *FlexSpace(void) {
   self.speakToggle.hidden = watch;
   ComposerTextView *tv = self.composer.textView;
   if (watch) {
-    tv.placeholder = @"What should I watch for, or tell the agents?";
+    tv.placeholder = @"A goal to watch for, or @Codex, @Claude, @Gemini to talk";
     tv.accessibilityHelp = @"Set a goal for the agents you are watching, like \"don't touch package.json\". Return adds it, Shift-Return adds a line.";
     [self.composer setSuggestions:@[ @[ @"Don't touch package.json", @"watch" ], @[ @"Use pnpm, not npm", @"watch" ], @[ @"Keep the tests passing", @"watch" ] ]];
   } else {
@@ -1581,7 +1591,7 @@ static NSView *FlexSpace(void) {
   NSDictionary *payload = [self.composer payload];
   NSString *text = payload[@"query"];
   if (!text.length) return;
-  if ([self.mode isEqual:@"watch"]) { [self addGoal:text]; return; }
+  if ([self.mode isEqual:@"watch"]) { [self watchSubmit:text]; return; }
 
   NSString *mode = self.mode;
   NSMutableArray *agents = [[self activeAgents] mutableCopy];
@@ -1901,12 +1911,13 @@ static NSString *Names(NSArray *paths) {
       : @"Paused · no agent task running. Watch starts again with the next task.";
   [sig addObject:gateText];
   [self renderSuggestions:w[@"suggestions"] ?: @[]];
+  [self renderConversations:w[@"conversations"] ?: @[]];
   NSString *signature = [sig description];
   if ([signature isEqual:self.watchSig]) return;
   self.watchSig = signature;
 
   for (NSView *v in [self.results.arrangedSubviews copy])
-    if (v != self.suggestBox) [v removeFromSuperview];
+    if (v != self.suggestBox && v != self.convBox) [v removeFromSuperview];
 
   // Goals.
   NSMutableArray *gv = [NSMutableArray array];
@@ -2155,6 +2166,113 @@ static NSString *Names(NSArray *paths) {
   fx_watch_dismiss((unsigned int)b.tag);
   [self.edits removeObjectForKey:@(b.tag)];
   self.watchSig = nil;
+  [self pollWatch];
+}
+
+// Watch's composer: "@Codex …" or "Ask Claude to review Gemini's change" starts a conversation;
+// anything else is a goal.
+- (void)watchSubmit:(NSString *)text {
+  NSString *repo = self.watchRepoOnly ? ([self repoPath] ?: @"") : @"";
+  NSDictionary *req = @{@"text" : text, @"repo" : repo};
+  NSString *json = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
+  NSDictionary *r = Core(fx_converse_start(json.UTF8String));
+  if ([r[@"ok"] boolValue]) {
+    [self.composer clear];
+    [self setStatusText:[NSString stringWithFormat:@"Talking with %@. I'll answer back until it's done, for up to 6 replies.", AgentLabel(r[@"agent"])]];
+    self.convSig = nil;
+    [self pollWatch];
+  } else if (r[@"addressed"] && ![r[@"addressed"] boolValue]) {
+    [self addGoal:text];
+  } else {
+    [self setStatusText:r[@"error"]];
+  }
+}
+
+static NSString *ConvState(NSDictionary *c) {
+  NSString *st = c[@"state"], *who = AgentLabel(c[@"agent"]);
+  long n = [c[@"replies"] longValue], max = [c[@"max_turns"] longValue];
+  NSString *turn = [NSString stringWithFormat:@"%ld of %ld replies", n, max];
+  if ([st isEqual:@"sending"] || [st isEqual:@"waiting"]) return [NSString stringWithFormat:@"Waiting for %@ · %@", who, turn];
+  if ([st isEqual:@"thinking"]) return [NSString stringWithFormat:@"Writing the next message · %@", turn];
+  if ([st isEqual:@"done"]) return [NSString stringWithFormat:@"Done · %@", turn];
+  if ([st isEqual:@"needs_you"]) return @"Needs you";
+  if ([st isEqual:@"stopped"]) return @"Stopped";
+  return @"Couldn't continue";
+}
+
+- (void)renderConversations:(NSArray *)list {
+  if (!self.convBox) {
+    self.convBox = [[NSStackView alloc] init];
+    self.convBox.orientation = NSUserInterfaceLayoutOrientationVertical;
+    self.convBox.alignment = NSLayoutAttributeLeading;
+    self.convBox.spacing = kGap;
+    self.convBox.detachesHiddenViews = YES;
+  }
+  if (self.convBox.superview != self.results || self.results.arrangedSubviews.firstObject != self.convBox) {
+    [self.convBox removeFromSuperview];
+    [self.results insertArrangedSubview:self.convBox atIndex:0];
+    [self.convBox.widthAnchor constraintEqualToAnchor:self.results.widthAnchor].active = YES;
+  }
+  NSString *sig = [list description];
+  if ([sig isEqual:self.convSig]) return;
+  self.convSig = sig;
+  for (NSView *v in [self.convBox.arrangedSubviews copy]) [v removeFromSuperview];
+  self.convBox.hidden = list.count == 0;
+  for (NSDictionary *c in list) {
+    NSString *agent = c[@"agent"], *st = c[@"state"];
+    BOOL running = [@[ @"sending", @"waiting", @"thinking" ] containsObject:st];
+    NSMutableArray *v = [NSMutableArray array];
+    NSString *head = [c[@"relay_from"] isKindOfClass:NSString.class]
+                         ? [NSString stringWithFormat:@"%@, about %@'s work", AgentLabel(agent), AgentLabel(c[@"relay_from"])]
+                         : [NSString stringWithFormat:@"Talking with %@", AgentLabel(agent)];
+    NSTextField *title = Line(head, 13, NSFontWeightSemibold, 1);
+    title.textColor = AgentColor(agent);
+    PillButton *btn = running ? SmallPill(@"Stop", @"stop.fill", self, @selector(stopConversation:))
+                              : SmallPill(@"Close", @"xmark", self, @selector(closeConversation:));
+    btn.tag = [c[@"id"] integerValue];
+    btn.toolTip = running ? @"Stop after the agent's current turn" : @"Remove this conversation from the panel";
+    [v addObject:Row(@[ title, FlexSpace(), btn ])];
+    NSTextField *state = Line(ConvState(c), 11, NSFontWeightMedium, 0.65);
+    if (running) state.textColor = Hex(0x69F0AE, 1);
+    if ([st isEqual:@"needs_you"] || [st isEqual:@"failed"]) state.textColor = Hex(0xFFD180, 1);
+    [v addObject:state];
+    for (NSDictionary *t in c[@"turns"]) {
+      NSString *who = t[@"who"];
+      BOOL you = [who isEqual:@"you"], halo = [who isEqual:@"halo"];
+      NSTextField *w = Line(you ? @"YOU" : halo ? @"HALO, FOR YOU" : AgentLabel(who).uppercaseString, 10, NSFontWeightSemibold, 0.55);
+      if (!you && !halo) w.textColor = AgentColor(who);
+      NSString *text = t[@"text"];
+      if (text.length > 700) text = [[text substringToIndex:699] stringByAppendingString:@"…"];
+      NSTextField *body = Label(text, 12, NSFontWeightRegular, you || halo ? 0.8 : 1);
+      NSStackView *turn = [NSStackView stackViewWithViews:@[ w, body ]];
+      turn.orientation = NSUserInterfaceLayoutOrientationVertical;
+      turn.alignment = NSLayoutAttributeLeading;
+      turn.spacing = 4;
+      [body.widthAnchor constraintEqualToAnchor:turn.widthAnchor].active = YES;
+      [v addObject:turn];
+    }
+    if ([c[@"note"] isKindOfClass:NSString.class]) {
+      NSTextField *note = Label(c[@"note"], 11, NSFontWeightRegular, 0.75);
+      [v addObject:note];
+    }
+    NSView *card = Card(v, kGap);
+    card.layer.borderColor = [AgentColor(agent) colorWithAlphaComponent:0.55].CGColor;
+    for (NSView *x in v)
+      if ([x isKindOfClass:NSStackView.class] || x.class == NSTextField.class) [x.widthAnchor constraintEqualToAnchor:card.widthAnchor constant:-2 * kInset].active = YES;
+    [self.convBox addArrangedSubview:card];
+    [card.widthAnchor constraintEqualToAnchor:self.convBox.widthAnchor].active = YES;
+  }
+}
+
+- (void)stopConversation:(NSButton *)b {
+  fx_converse_stop((unsigned int)b.tag);
+  self.convSig = nil;
+  [self pollWatch];
+}
+
+- (void)closeConversation:(NSButton *)b {
+  fx_converse_close((unsigned int)b.tag);
+  self.convSig = nil;
   [self pollWatch];
 }
 

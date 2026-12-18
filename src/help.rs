@@ -409,6 +409,15 @@ fn short(s: &str, n: usize) -> String {
     }
 }
 
+/// Haiku, for other parts of Halo (the conversation's follow-ups).
+pub fn judge(prompt: &str) -> Result<String, String> {
+    claude_judge(prompt)
+}
+
+pub fn short_text(s: &str, n: usize) -> String {
+    short(s, n)
+}
+
 /// The real judge: Claude Code headless, Haiku, low effort, no tools, in Halo's own folder.
 fn claude_judge(prompt: &str) -> Result<String, String> {
     let mut c = Command::new("claude");

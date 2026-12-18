@@ -1012,6 +1012,7 @@ fn add_help(v: &mut Value, note: Option<String>) {
     }
     v["suggestions"] = Value::Array(open.iter().map(crate::help::suggestion_json).collect());
     v["screen"] = json!({ "note": note, "interval_s": crate::engine::watch_screen_secs() });
+    v["conversations"] = crate::converse::list_json();
 }
 
 /// Which steps break which goals: (session index, step index) -> goal ids.
@@ -1237,6 +1238,15 @@ pub fn fixture(now: u128) -> Value {
     let on = vec!["codex".to_string(), "claude".to_string()];
     let hosts: HashSet<String> = ["codex", "claude", "gemini"].iter().map(|s| s.to_string()).collect();
     add_gate(&mut v, &on, &hosts);
+    v["conversations"] = json!([{
+        "id": 1, "agent": "codex", "goal": "also add a --json flag to list", "relay_from": null, "channel": "cli",
+        "state": "waiting", "note": null, "max_turns": 6, "replies": 1,
+        "turns": [
+            {"who": "you", "text": "also add a --json flag to list", "at": now - 90_000},
+            {"who": "codex", "text": "Added `--json` to `list`: it prints the todos as a JSON array. I didn't add a test for it yet.", "at": now - 60_000},
+            {"who": "halo", "text": "Add a test for list --json, then run the whole test suite.", "at": now - 55_000}
+        ]
+    }]);
     v
 }
 
