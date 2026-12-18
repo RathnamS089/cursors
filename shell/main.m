@@ -946,6 +946,10 @@ static NSInteger ScopeIndex(NSString *s) {
 @property NSMutableDictionary<NSNumber *, NSString *> *edits, *suggestNotes;
 @property NSMutableDictionary<NSNumber *, NSArray *> *goalAgents;
 @property(strong) ACCursors *cursors;  // agent pointers over code editors
+@property(strong) NSPanel *brief;       // the small menu bar box: one line, Return sends
+@property(strong) NSTextField *briefField;
+@property(strong) NSTextField *briefStatus;
+@property(copy) NSString *briefJob;
 @property BOOL cursorsBusy;
 @property BOOL snapshotting;  // `--snapshot`: building views for the layout check only
 @property NSStackView *results;
@@ -1005,7 +1009,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
 
 // Opening Halo again (Finder, Spotlight, Dock) brings the panel back.
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
-  [self showPanel];
+  if (!self.brief.isVisible) [self toggleBrief];  // the brief box, not the big panel
   return YES;
 }
 
@@ -1024,7 +1028,8 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
   self.item.button.image = [NSImage imageWithSystemSymbolName:@"circle.dashed" accessibilityDescription:@"Halo"];
   self.item.button.toolTip = @"Halo";
   self.item.button.target = self;
-  self.item.button.action = @selector(togglePanel);
+  self.item.button.action = @selector(statusClick);
+  [self.item.button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];
 
   self.autoOn = YES;
   [self buildPanel];
@@ -1045,7 +1050,8 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
   EventHotKeyID hid = {'FXTS', 1};
   RegisterEventHotKey(kVK_Space, optionKey, hid, GetApplicationEventTarget(), 0, &ref);
 
-  [self showPanel];
+  // The menu bar brief box; the big panel only on request.
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self toggleBrief]; });
 
   // FIX_THIS_TEST_SUBMIT="…": for a scripted test, send that fix request (no screenshot) to
   // every signed-in agent once the sign-in checks are done.
@@ -1335,6 +1341,120 @@ static NSView *FlexSpace(void) {
   ]];
   [self.scroll setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
   [self.scroll setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
+}
+
+#pragma mark Brief box
+
+// Click: the small brief box. Right-click or ⌥-click: a menu with the full panel.
+- (void)statusClick {
+  NSEvent *e = NSApp.currentEvent;
+  if (e.type == NSEventTypeRightMouseUp || (e.modifierFlags & NSEventModifierFlagOption)) {
+    NSMenu *m = [[NSMenu alloc] initWithTitle:@"Halo"];
+    NSMenuItem *full = [m addItemWithTitle:@"Open full panel" action:@selector(togglePanel) keyEquivalent:@""];
+    full.target = self;
+    NSMenuItem *repo = [m addItemWithTitle:[NSString stringWithFormat:@"Repo: %@", [[self repoPath] lastPathComponent] ?: @"none"] action:@selector(chooseRepo) keyEquivalent:@""];
+    repo.target = self;
+    [m addItem:NSMenuItem.separatorItem];
+    [m addItemWithTitle:@"Quit Halo" action:@selector(terminate:) keyEquivalent:@"q"];
+    self.item.menu = m;  // shown once for this click, then the click goes back to the brief box
+    [self.item.button performClick:nil];
+    self.item.menu = nil;
+    return;
+  }
+  [self toggleBrief];
+}
+
+- (void)buildBrief {
+  NSPanel *p = [[FXPanel alloc] initWithContentRect:NSMakeRect(0, 0, 520, 74)
+                                          styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                            backing:NSBackingStoreBuffered
+                                              defer:YES];
+  p.opaque = NO;
+  p.backgroundColor = NSColor.clearColor;
+  p.hasShadow = YES;
+  p.level = NSStatusWindowLevel;
+  p.hidesOnDeactivate = NO;
+  p.releasedWhenClosed = NO;
+  p.becomesKeyOnlyIfNeeded = NO;
+  p.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+  NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:p.contentView.bounds];
+  bg.material = NSVisualEffectMaterialHUDWindow;
+  bg.state = NSVisualEffectStateActive;
+  bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+  bg.wantsLayer = YES;
+  bg.layer.cornerRadius = 16;
+  bg.layer.masksToBounds = YES;
+  bg.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  p.contentView = bg;
+  NSTextField *f = [[NSTextField alloc] initWithFrame:NSMakeRect(16, 34, 488, 28)];
+  f.placeholderString = @"Brief for Codex, Claude and Gemini. Return sends.";
+  f.font = [NSFont systemFontOfSize:15 weight:NSFontWeightMedium];
+  f.bezeled = NO;
+  f.drawsBackground = NO;
+  f.focusRingType = NSFocusRingTypeNone;
+  f.target = self;
+  f.action = @selector(sendBrief);
+  [bg addSubview:f];
+  NSTextField *st = [NSTextField labelWithString:@""];
+  st.frame = NSMakeRect(16, 10, 488, 18);
+  st.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
+  st.textColor = NSColor.secondaryLabelColor;
+  st.lineBreakMode = NSLineBreakByTruncatingTail;
+  [bg addSubview:st];
+  self.brief = p;
+  self.briefField = f;
+  self.briefStatus = st;
+}
+
+- (void)toggleBrief {
+  if (!self.brief) [self buildBrief];
+  if (self.brief.isVisible) { [self.brief orderOut:nil]; return; }
+  // Under the menu bar icon; top centre of the main screen when the icon isn't placed yet.
+  NSWindow *bw = self.item.button.window;
+  NSRect s = (bw.screen ?: NSScreen.mainScreen).visibleFrame;
+  NSRect b = bw ? [bw convertRectToScreen:self.item.button.frame] : NSZeroRect;
+  CGFloat x = NSIsEmptyRect(b) ? NSMidX(s) - 260 : MIN(MAX(NSMidX(b) - 260, NSMinX(s) + 8), NSMaxX(s) - 528);
+  [self.brief setFrameOrigin:NSMakePoint(x, NSMaxY(s) - 74 - 6)];
+  [self updateBriefStatus];
+  [NSApp activateIgnoringOtherApps:YES];
+  [self.brief makeKeyAndOrderFront:nil];
+  [self.brief makeFirstResponder:self.briefField];
+}
+
+- (void)sendBrief {
+  NSString *text = [self.briefField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  if (!text.length) return;
+  if (![self repoPath]) { self.briefStatus.stringValue = @"Pick a repo first: right-click the Halo icon > Repo."; return; }
+  NSDictionary *req = @{@"mode" : @"fix", @"text" : text, @"agents" : @[ @"codex", @"claude", @"gemini" ], @"brief" : @YES, @"screen" : @YES, @"scope" : @"workspace"};
+  NSString *json = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
+  self.briefStatus.stringValue = @"Sending…";
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSDictionary *r = Core(fx_submit(json.UTF8String));
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if ([r[@"ok"] boolValue]) {
+        self.briefJob = r[@"id"];
+        self.briefField.stringValue = @"";
+        [self.brief orderOut:nil];  // out of the way: watch the editor
+      } else {
+        self.briefStatus.stringValue = [r[@"error"] isKindOfClass:NSString.class] ? r[@"error"] : @"Couldn't send.";
+      }
+    });
+  });
+}
+
+// One line on the brief's job: each agent's state, then what was written.
+- (void)updateBriefStatus {
+  if (!self.briefStatus) return;
+  NSString *repo = [[self repoPath] lastPathComponent];
+  NSDictionary *job = nil;
+  for (NSDictionary *j in self.snap[@"jobs"]) if ([j[@"id"] isEqual:self.briefJob]) job = j;
+  if (!job) { self.briefStatus.stringValue = repo ? [NSString stringWithFormat:@"Writes into %@. Right-click the icon for more.", repo] : @"Right-click the icon to pick a repo."; return; }
+  NSMutableArray *parts = [NSMutableArray array];
+  for (NSDictionary *r in job[@"runs"]) [parts addObject:[NSString stringWithFormat:@"%@ %@", r[@"label"], r[@"state"]]];
+  NSString *line = [parts componentsJoinedByString:@" · "];
+  if ([job[@"consensus"] isKindOfClass:NSString.class]) line = [line stringByAppendingFormat:@"  —  %@", job[@"consensus"]];
+  self.briefStatus.stringValue = line;
+  self.briefStatus.toolTip = line;
 }
 
 - (void)togglePanel {
@@ -2542,6 +2662,7 @@ static NSString *ConvState(NSDictionary *c) {
   self.snap = s;
   if ([s[@"version"] longLongValue] == self.version) return;
   self.version = [s[@"version"] longLongValue];
+  [self updateBriefStatus];
   [self render];
 }
 

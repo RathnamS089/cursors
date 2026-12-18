@@ -105,6 +105,8 @@ pub struct Job {
 pub struct Context {
     pub scope: String,
     pub deep: bool,
+    /// From the menu bar brief box: fast settings, no review rounds, results written live.
+    pub brief: bool,
     pub attachments: Vec<String>,
 }
 
@@ -125,7 +127,7 @@ impl Context {
                 images.push(a.clone());
             }
         }
-        RunOpts { web: self.scope != "workspace", deep: self.deep, dirs, images }
+        RunOpts { web: self.scope != "workspace" && !self.brief, deep: self.deep, fast: self.brief, dirs, images }
     }
 
     /// Lines for the prompt: where to look, how hard, and the attached files.
@@ -243,6 +245,9 @@ pub struct Request {
     pub deep: bool,
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// Sent from the menu bar brief box (see Context::brief).
+    #[serde(default)]
+    pub brief: bool,
 }
 
 /// Start a job. Blocks only for the screenshot; the agents run on their own threads.
@@ -272,6 +277,8 @@ pub fn submit(req: Request) -> Value {
     let (image, source) = if req.screen {
         match freefall::capture(&id) {
             Ok((p, s)) => (Some(p), Some(s.to_string())),
+            // A brief goes out anyway; the screen is a bonus there.
+            Err(_) if req.brief => (None, None),
             Err(err) => return json!({ "ok": false, "error": err }),
         }
     } else {
@@ -283,7 +290,7 @@ pub fn submit(req: Request) -> Value {
         _ => "all-web".to_string(),
     };
     let attachments: Vec<String> = req.attachments.into_iter().filter(|a| Path::new(a).exists()).collect();
-    let ctx = Context { scope: scope.clone(), deep: req.deep, attachments: attachments.clone() };
+    let ctx = Context { scope: scope.clone(), deep: req.deep, brief: req.brief, attachments: attachments.clone() };
     let job = Job {
         id: id.clone(),
         mode: if fix { "fix".into() } else { "talk".into() },
@@ -354,22 +361,26 @@ fn after_fix(id: &str, agent: &str, repo: &Path) {
     let reviews: Vec<(String, String, String)> = run.reviews.iter().map(|r| (r.by.clone(), r.verdict.clone(), r.notes.clone())).collect();
     let md = crate::consensus::points_md(agent, &job.text, &run.state, &run.files, &run.stat, &run.reply, &reviews);
     crate::consensus::write_points(repo, id, agent, &md);
-    // Settle once: the last agent to finish claims it.
-    let todo = {
+    // Re-cluster every time an agent finishes and write whatever is decided (consensus.rs);
+    // the last agent to finish also settles the spots nobody agreed on.
+    let (todo, all_done) = {
         let mut e = engine().lock().unwrap();
         let Some(j) = e.jobs.iter_mut().find(|j| j.id == id) else { return };
         let done = j.runs.iter().all(|r| matches!(r.state.as_str(), "ready" | "nochange" | "failed" | "accepted" | "discarded"));
-        if !done || j.consensus.is_some() {
-            return;
+        if j.consensus.as_deref().map(|c| !c.starts_with("Writing")).unwrap_or(false) && done {
+            return; // already settled
         }
-        j.consensus = Some("Comparing the agents' changes…".into());
-        j.runs
+        j.consensus = Some("Writing what the agents agree on…".into());
+        let runs = j
+            .runs
             .iter()
             .filter(|r| r.state == "ready")
             .filter_map(|r| r.worktree.clone().map(|wt| (r.agent.clone(), wt, r.base_commit.clone())))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        bump(&mut e);
+        (runs, done)
     };
-    let summary = crate::consensus::settle(repo, &todo);
+    let summary = crate::consensus::progress(repo, id, &todo, job.runs.len(), all_done);
     let mut e = engine().lock().unwrap();
     if let Some(j) = e.jobs.iter_mut().find(|j| j.id == id) {
         j.consensus = Some(summary);
@@ -461,6 +472,14 @@ fn fix_run(id: &str, agent: &str, repo: &Path, base: &str, text: &str, image: Op
             r.files = files.clone();
             r.stat = stat.clone();
         });
+        // Brief mode: no review rounds; the other agents' versions are the check (consensus.rs).
+        if ctx.brief {
+            with_run(id, agent, |r| {
+                r.state = "ready".into();
+                r.detail = "Done".into();
+            });
+            return Ok(());
+        }
         // Review by a different signed-in agent.
         let ready: Vec<String> = {
             let e = engine().lock().unwrap();

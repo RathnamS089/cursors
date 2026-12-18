@@ -38,6 +38,8 @@ pub struct Hunk {
     pub old_start: usize,
     pub old_len: usize,
     pub new_start: usize,
+    /// The first changed line on the new side (new_start plus the leading context lines).
+    pub line: usize,
     /// The hunk as git wrote it, from its `@@` line.
     pub body: String,
     pub added: Vec<String>,
@@ -75,7 +77,7 @@ pub fn hunks(diff: &str) -> Vec<Hunk> {
             let parts: Vec<&str> = line.split_whitespace().collect();
             let (os, ol) = parts.get(1).map(|s| range(s)).unwrap_or((0, 0));
             let (ns, _) = parts.get(2).map(|s| range(s)).unwrap_or((0, 0));
-            out.push(Hunk { file: f, old_start: os, old_len: ol, new_start: ns, body: format!("{line}\n"), added: vec![], removed: vec![] });
+            out.push(Hunk { file: f, old_start: os, old_len: ol, new_start: ns, line: ns.max(1), body: format!("{line}\n"), added: vec![], removed: vec![] });
             continue;
         }
         if let Some(h) = out.last_mut() {
@@ -84,6 +86,9 @@ pub fn hunks(diff: &str) -> Vec<Hunk> {
             }
             h.body.push_str(line);
             h.body.push('\n');
+            if line.starts_with(' ') && h.added.is_empty() && h.removed.is_empty() && !h.body.lines().skip(1).any(|l| l.starts_with('+') || l.starts_with('-')) {
+                h.line = h.new_start + h.body.lines().skip(1).filter(|l| l.starts_with(' ')).count();
+            }
             if let Some(a) = line.strip_prefix('+') {
                 if !norm(a).is_empty() {
                     h.added.push(norm(a));
@@ -257,50 +262,206 @@ pub fn write_points(repo: &Path, job: &str, agent: &str, md: &str) {
     }
 }
 
-/// Compare finished agents and apply what two or more agree on to the person's working tree.
-/// Returns a one-line summary for the job card.
-pub fn settle(repo: &Path, runs: &[(String, PathBuf, String)]) -> String {
+// ---------------------------------------------------------------- Clustering
+
+/// How alike two versions of a change are, 0..1 (same file assumed).
+pub fn similarity(a: &Hunk, b: &Hunk) -> f64 {
+    (share(&a.added, &b.added) + share(&a.removed, &b.removed)) / 2.0
+}
+
+fn overlaps(a: &Hunk, b: &Hunk) -> bool {
+    a.file == b.file && !(a.old_start > b.old_start + b.old_len.max(1) + NEAR || b.old_start > a.old_start + a.old_len.max(1) + NEAR)
+}
+
+/// A group of like versions of one spot, and the version at its center.
+#[derive(Clone, Debug)]
+pub struct Cluster {
+    pub agents: Vec<String>,
+    pub medoid: Hunk,
+    /// The medoid's mean similarity to every version of the spot: the tie-breaker.
+    pub centrality: f64,
+}
+
+/// One spot in the code (versions that overlap), with its clusters best first.
+#[derive(Clone, Debug)]
+pub struct Region {
+    pub ranked: Vec<Cluster>,
+}
+
+/// Group the agents' versions spot by spot, then, in each spot, cluster like versions around a
+/// medoid (k-medoids with a similarity threshold instead of a fixed k). Clusters rank by how
+/// many agents they hold, then by how central their medoid is among all versions of the spot.
+pub fn regions(diffs: &[(String, String)]) -> Vec<Region> {
+    let all: Vec<(String, Hunk)> = diffs.iter().flat_map(|(a, d)| hunks(d).into_iter().map(move |h| (a.clone(), h))).collect();
+    // Spots: connected groups of overlapping versions.
+    let n = all.len();
+    let mut group: Vec<usize> = (0..n).collect();
+    fn root(g: &mut Vec<usize>, i: usize) -> usize {
+        let mut r = i;
+        while g[r] != r {
+            r = g[r];
+        }
+        g[i] = r;
+        r
+    }
+    for i in 0..n {
+        for j in i + 1..n {
+            if overlaps(&all[i].1, &all[j].1) {
+                let (ri, rj) = (root(&mut group, i), root(&mut group, j));
+                group[ri] = rj;
+            }
+        }
+    }
+    let mut spots: Vec<Vec<usize>> = Vec::new();
+    let mut seen: Vec<Option<usize>> = vec![None; n];
+    for i in 0..n {
+        let r = root(&mut group, i);
+        match seen[r] {
+            Some(k) => spots[k].push(i),
+            None => {
+                seen[r] = Some(spots.len());
+                spots.push(vec![i]);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for spot in spots {
+        let central = |i: usize| spot.iter().map(|&j| similarity(&all[i].1, &all[j].1)).sum::<f64>() / spot.len() as f64;
+        // Seed clusters from the most central versions first.
+        let mut order = spot.clone();
+        order.sort_by(|&x, &y| central(y).partial_cmp(&central(x)).unwrap_or(std::cmp::Ordering::Equal));
+        let mut clusters: Vec<Vec<usize>> = Vec::new();
+        for i in order {
+            match clusters.iter_mut().find(|c| similarity(&all[c[0]].1, &all[i].1) >= AGREE && !c.iter().any(|&m| all[m].0 == all[i].0)) {
+                Some(c) => c.push(i),
+                None => clusters.push(vec![i]),
+            }
+        }
+        let mut ranked: Vec<Cluster> = clusters
+            .into_iter()
+            .map(|c| {
+                let medoid = *c
+                    .iter()
+                    .max_by(|&&x, &&y| {
+                        let sx: f64 = c.iter().map(|&m| similarity(&all[x].1, &all[m].1)).sum();
+                        let sy: f64 = c.iter().map(|&m| similarity(&all[y].1, &all[m].1)).sum();
+                        sx.partial_cmp(&sy).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .unwrap();
+                Cluster { agents: c.iter().map(|&m| all[m].0.clone()).collect(), medoid: all[medoid].1.clone(), centrality: central(medoid) }
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.agents.len().cmp(&a.agents.len()).then(b.centrality.partial_cmp(&a.centrality).unwrap_or(std::cmp::Ordering::Equal)));
+        out.push(Region { ranked });
+    }
+    out
+}
+
+// ---------------------------------------------------------------- Writing live
+
+/// Spots already written per job: (file, first old line, last old line).
+fn written() -> &'static Mutex<std::collections::HashMap<String, Vec<(String, usize, usize)>>> {
+    static W: OnceLock<Mutex<std::collections::HashMap<String, Vec<(String, usize, usize)>>>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// One writer at a time, so two agents finishing together never interleave in a file.
+fn pen() -> &'static Mutex<()> {
+    static P: OnceLock<Mutex<()>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(()))
+}
+
+/// Write `final_text` over `orig` in a few quick steps, line by line, so the editor (which
+/// reloads files changed on disk) shows the change being written. The pointer follows.
+fn type_in(path: &Path, orig: &str, final_text: &str, agents: &[String], step_ms: u64) {
+    let o: Vec<&str> = orig.split_inclusive('\n').collect();
+    let f: Vec<&str> = final_text.split_inclusive('\n').collect();
+    let pre = o.iter().zip(f.iter()).take_while(|(a, b)| a == b).count();
+    let max_suf = o.len().min(f.len()) - pre;
+    let suf = o.iter().rev().zip(f.iter().rev()).take(max_suf).take_while(|(a, b)| a == b).count();
+    let new_mid = &f[pre..f.len() - suf];
+    let tail: String = o[o.len() - suf..].concat();
+    let head: String = o[..pre].concat();
+    let key = format!("write-{}", path.to_string_lossy());
+    let steps = new_mid.len().max(1);
+    let every = (steps / 40).max(1); // at most ~40 writes per spot
+    for k in (0..=new_mid.len()).step_by(every) {
+        let text = format!("{head}{}{tail}", new_mid[..k].concat());
+        let _ = std::fs::write(path, text);
+        push(Event { key: key.clone(), agents: agents.to_vec(), verb: "writing".into(), path: path.to_string_lossy().to_string(), line: pre + k.max(1), at: now_ms() });
+        std::thread::sleep(std::time::Duration::from_millis(step_ms));
+    }
+    let _ = std::fs::write(path, final_text);
+}
+
+/// Apply one cluster's medoid to the person's file, written live. False if it doesn't apply.
+fn write_spot(repo: &Path, c: &Cluster, step_ms: u64) -> bool {
+    let _g = pen().lock().unwrap();
+    let file = repo.join(&c.medoid.file);
+    let Ok(orig) = std::fs::read_to_string(&file) else { return false };
+    let p = std::env::temp_dir().join(format!("halo-spot-{}-{}.patch", std::process::id(), now_ms()));
+    if std::fs::write(&p, patch(&c.medoid)).is_err() {
+        return false;
+    }
+    let ps = p.to_string_lossy().to_string();
+    let ok = git::git(repo, &["apply", "--check", &ps]).is_ok() && git::git(repo, &["apply", &ps]).is_ok();
+    let _ = std::fs::remove_file(&p);
+    if !ok {
+        return false;
+    }
+    let Ok(final_text) = std::fs::read_to_string(&file) else { return true };
+    type_in(&file, &orig, &final_text, &c.agents, step_ms);
+    let line = c.medoid.line.max(1);
+    let verb = if c.agents.len() > 1 { "agree on" } else { "chose" };
+    push(Event { key: format!("agree-{}-{}", c.medoid.file, line), agents: c.agents.clone(), verb: verb.into(), path: file.to_string_lossy().to_string(), line, at: now_ms() });
+    true
+}
+
+/// Called each time an agent of job `job` finishes: re-cluster what the finished agents did and
+/// write every spot that is decided. A spot is decided once a majority of all the job's agents
+/// agree on it, or, when every agent is done, by its best-ranked cluster. Returns the job card's line.
+pub fn progress(repo: &Path, job: &str, runs: &[(String, PathBuf, String)], total: usize, all_done: bool) -> String {
     let diffs: Vec<(String, String)> = runs.iter().map(|(a, wt, base)| (a.clone(), git::diff(wt, base))).filter(|(_, d)| !d.trim().is_empty()).collect();
-    if diffs.len() < 2 {
-        return "Fewer than two agents changed anything, so there is nothing to agree on.".into();
-    }
-    let found = agreements(&diffs);
-    if found.is_empty() {
-        return "No change was made the same way by two agents. Their points are in .halo/.".into();
-    }
-    let (mut applied, mut skipped) = (0, 0);
-    let mut lines = Vec::new();
-    for (i, a) in found.iter().enumerate() {
-        let p = std::env::temp_dir().join(format!("halo-agree-{}-{i}.patch", std::process::id()));
-        let ok = std::fs::write(&p, patch(&a.hunk)).is_ok()
-            && git::git(repo, &["apply", "--check", &p.to_string_lossy()]).is_ok()
-            && git::git(repo, &["apply", &p.to_string_lossy()]).is_ok();
-        let _ = std::fs::remove_file(&p);
-        if ok {
-            applied += 1;
-            let line = a.hunk.new_start.max(1);
-            lines.push(format!("{}:{}", a.hunk.file, line));
-            push(Event {
-                key: format!("agree-{}-{}", a.hunk.file, line),
-                agents: a.agents.clone(),
-                verb: "agree on".into(),
-                path: repo.join(&a.hunk.file).to_string_lossy().to_string(),
-                line,
-                at: now_ms() + i as u128 * 2500, // one jump at a time
-            });
+    let majority = total / 2 + 1;
+    let mut wrote = Vec::new();
+    let mut skipped = 0;
+    for r in regions(&diffs) {
+        let Some(best) = r.ranked.first() else { continue };
+        let decided = best.agents.len() >= majority.min(2).max(if total <= 1 { 1 } else { 2 }) || all_done;
+        if !decided {
+            continue;
+        }
+        let (f, a, b) = (best.medoid.file.clone(), best.medoid.old_start, best.medoid.old_start + best.medoid.old_len);
+        {
+            let w = written().lock().unwrap();
+            if w.get(job).map(|v| v.iter().any(|(wf, wa, wb)| *wf == f && a <= *wb && *wa <= b)).unwrap_or(false) {
+                continue;
+            }
+        }
+        if write_spot(repo, best, 30) {
+            written().lock().unwrap().entry(job.to_string()).or_default().push((f.clone(), a, b));
+            wrote.push(format!("{}:{} ({})", f, best.medoid.line.max(1), best.agents.iter().map(|x| label(x)).collect::<Vec<_>>().join(" + ")));
         } else {
             skipped += 1;
         }
     }
-    let mut s = format!("Agreed and applied to your files: {applied} change{}", if applied == 1 { "" } else { "s" });
-    if !lines.is_empty() {
-        s.push_str(&format!(" ({})", lines.join(", ")));
+    let total_written = written().lock().unwrap().get(job).map(|v| v.len()).unwrap_or(0);
+    let mut s = if all_done { format!("Done. Wrote {total_written} spot{} into your files", if total_written == 1 { "" } else { "s" }) } else { format!("Writing… {total_written} spot{} so far", if total_written == 1 { "" } else { "s" }) };
+    if !wrote.is_empty() {
+        s.push_str(&format!(": {}", wrote.join(", ")));
     }
     if skipped > 0 {
-        s.push_str(&format!(". {skipped} agreed change{} didn't apply cleanly to your files and were left out", if skipped == 1 { "" } else { "s" }));
+        s.push_str(&format!(". {skipped} didn't apply cleanly to your files and were left out"));
     }
-    s.push_str(". Not committed: check your diff.");
+    if all_done {
+        s.push_str(". Not committed: check your diff.");
+    }
     s
+}
+
+/// Every agent done at once (tests, and callers that don't stream).
+pub fn settle(repo: &Path, runs: &[(String, PathBuf, String)]) -> String {
+    progress(repo, &format!("settle-{}", now_ms()), runs, runs.len(), true)
 }
 
 #[cfg(test)]
@@ -349,6 +510,26 @@ mod tests {
     }
 
     #[test]
+    fn clusters_rank_by_agents_then_centrality() {
+        let codex = d("auth.py", 10, &["eval(x)"], &["ast.literal_eval(x)"]);
+        let claude = d("auth.py", 10, &["eval(x)"], &["ast.literal_eval(x)"]);
+        let gemini = d("auth.py", 11, &["eval(x)"], &["json.loads(x)"]);
+        let r = regions(&[("codex".into(), codex.clone()), ("claude".into(), claude), ("gemini".into(), gemini.clone())]);
+        assert_eq!(r.len(), 1, "one spot");
+        assert_eq!(r[0].ranked.len(), 2);
+        assert_eq!(r[0].ranked[0].agents.len(), 2);
+        assert!(r[0].ranked[0].medoid.added.contains(&"ast.literal_eval(x)".to_string()));
+        // Near-identical versions (one adds a log line) still cluster; the odd one is ranked second.
+        let a = d("q.py", 5, &["run(sql + id)"], &["run(sql, [id])", "log(id)"]);
+        let b = d("q.py", 5, &["run(sql + id)"], &["run(sql, [id])"]);
+        let c = d("q.py", 5, &["run(sql + id)"], &["run(sql % id)"]);
+        let r = regions(&[("codex".into(), a), ("claude".into(), b), ("gemini".into(), c)]);
+        assert_eq!(r[0].ranked.len(), 2);
+        assert_eq!(r[0].ranked[0].agents.len(), 2);
+        assert_eq!(r[0].ranked[1].agents, vec!["gemini"]);
+    }
+
+    #[test]
     fn points_file() {
         let md = points_md("gemini", "fix security issues", "ready", &["auth.py".into()], "1 file changed", "Replaced eval.", &[("claude".into(), "APPROVE".into(), "Looks right.".into())]);
         assert!(md.starts_with("# Gemini's points"));
@@ -377,10 +558,11 @@ mod tests {
             runs.push((agent.to_string(), wt, base.clone()));
         }
         let s = settle(&dir, &runs);
-        assert!(s.contains("1 change (a.py:"), "{s}");
+        assert!(s.contains("Wrote 1 spot") && s.contains("a.py:2 (Codex + Claude)"), "{s}");
         assert_eq!(std::fs::read_to_string(dir.join("a.py")).unwrap(), "x = 1\ny = ast.literal_eval(s)\nz = 3\n");
         let p = pointers(now_ms());
         assert!(p.iter().any(|v| v["name"] == "Codex + Claude" && v["verb"] == "agree on"), "{p:?}");
+        assert!(p.iter().any(|v| v["verb"] == "writing"), "{p:?}");
         for (_, wt, _) in &runs {
             let _ = std::fs::remove_dir_all(wt);
         }

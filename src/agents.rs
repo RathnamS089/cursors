@@ -59,6 +59,8 @@ pub enum Access {
 pub struct RunOpts {
     pub web: bool,
     pub deep: bool,
+    /// Brief mode: each agent's quicker setting (Claude Haiku, Codex low effort, Gemini Flash).
+    pub fast: bool,
     pub dirs: Vec<String>,
     /// Attached images, given to Codex with -i (the others read them from `dirs`).
     pub images: Vec<String>,
@@ -139,6 +141,9 @@ pub fn run_agent(agent: &str, access: Access, cwd: &Path, prompt: &str, image: O
             if opts.deep {
                 c.args(["--effort", "high"]);
             }
+            if opts.fast {
+                c.args(["--model", "haiku"]);
+            }
             for d in &dirs {
                 c.args(["--add-dir", d]);
             }
@@ -148,6 +153,8 @@ pub fn run_agent(agent: &str, access: Access, cwd: &Path, prompt: &str, image: O
             c.arg("-C").arg(cwd);
             if opts.deep {
                 c.args(["-c", "model_reasoning_effort=\"high\""]);
+            } else if opts.fast {
+                c.args(["-c", "model_reasoning_effort=\"low\""]);
             }
             if let Some(i) = image {
                 c.arg("-i").arg(i);
@@ -158,6 +165,7 @@ pub fn run_agent(agent: &str, access: Access, cwd: &Path, prompt: &str, image: O
             c.arg("-o").arg(&reply_file).arg(prompt);
         }
         _ => {
+            let gemini_model = if opts.fast { "gemini-3.8-flash-medium" } else { gemini_model };
             c.args(["-p", prompt, "--output-format", "stream-json", "--model", gemini_model, "--mode", if access == Access::Edit { "accept-edits" } else { "plan" }]);
             c.args(["--settings", r#"{"permissions":{"allow":["command(git status)","command(git diff)","command(ls)","command(cat)","command(grep)"]}}"#]);
             for d in &dirs {
