@@ -370,6 +370,7 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
 @end
 @implementation FXPanel
 - (BOOL)canBecomeKeyWindow { return YES; }
+
 // A menu bar app is often not the active app, so its Edit menu may not see ⌘C/⌘V. The panel
 // handles the standard edit shortcuts itself and sends them to whatever has focus.
 - (BOOL)performKeyEquivalent:(NSEvent *)e {
@@ -2208,6 +2209,14 @@ static NSString *ConvState(NSDictionary *c) {
     self.convBox.spacing = kGap;
     self.convBox.detachesHiddenViews = YES;
   }
+  // Only in the results while there is a conversation (a hidden, empty stack there upset the
+  // panel's width).
+  if (!list.count) {
+    [self.convBox removeFromSuperview];
+    self.convSig = nil;
+    return;
+  }
+  self.convBox.translatesAutoresizingMaskIntoConstraints = NO;
   if (self.convBox.superview != self.results || self.results.arrangedSubviews.firstObject != self.convBox) {
     [self.convBox removeFromSuperview];
     [self.results insertArrangedSubview:self.convBox atIndex:0];
@@ -2217,7 +2226,6 @@ static NSString *ConvState(NSDictionary *c) {
   if ([sig isEqual:self.convSig]) return;
   self.convSig = sig;
   for (NSView *v in [self.convBox.arrangedSubviews copy]) [v removeFromSuperview];
-  self.convBox.hidden = list.count == 0;
   for (NSDictionary *c in list) {
     NSString *agent = c[@"agent"], *st = c[@"state"];
     BOOL running = [@[ @"sending", @"waiting", @"thinking" ] containsObject:st];
@@ -2236,12 +2244,18 @@ static NSString *ConvState(NSDictionary *c) {
     if (running) state.textColor = Hex(0x69F0AE, 1);
     if ([st isEqual:@"needs_you"] || [st isEqual:@"failed"]) state.textColor = Hex(0xFFD180, 1);
     [v addObject:state];
-    for (NSDictionary *t in c[@"turns"]) {
+    // A finished conversation shows its last two turns; a running one all of them.
+    NSArray *turns = c[@"turns"];
+    if (!running && turns.count > 2) {
+      [v addObject:Line([NSString stringWithFormat:@"%lu earlier messages", (unsigned long)turns.count - 2], 11, NSFontWeightRegular, 0.5)];
+      turns = [turns subarrayWithRange:NSMakeRange(turns.count - 2, 2)];
+    }
+    for (NSDictionary *t in turns) {
       NSString *who = t[@"who"];
       BOOL you = [who isEqual:@"you"], halo = [who isEqual:@"halo"];
       NSTextField *w = Line(you ? @"YOU" : halo ? @"HALO, FOR YOU" : AgentLabel(who).uppercaseString, 10, NSFontWeightSemibold, 0.55);
       if (!you && !halo) w.textColor = AgentColor(who);
-      NSString *text = t[@"text"];
+      NSString *text = [t[@"shown"] isKindOfClass:NSString.class] ? t[@"shown"] : t[@"text"];
       if (text.length > 700) text = [[text substringToIndex:699] stringByAppendingString:@"…"];
       NSTextField *body = Label(text, 12, NSFontWeightRegular, you || halo ? 0.8 : 1);
       NSStackView *turn = [NSStackView stackViewWithViews:@[ w, body ]];

@@ -32,6 +32,8 @@ pub struct Turn {
     pub who: String,
     pub text: String,
     pub at: u128,
+    /// What the panel shows when it differs from what was sent (a relay's long context).
+    pub shown: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -85,7 +87,7 @@ fn load() -> Vec<Conv> {
                 channel: s(c, "channel").unwrap_or_default(),
                 cwd: s(c, "cwd"),
                 session: s(c, "session"),
-                turns: c["turns"].as_array().cloned().unwrap_or_default().iter().map(|t| Turn { who: s(t, "who").unwrap_or_default(), text: s(t, "text").unwrap_or_default(), at: t["at"].as_u64().unwrap_or(0) as u128 }).collect(),
+                turns: c["turns"].as_array().cloned().unwrap_or_default().iter().map(|t| Turn { who: s(t, "who").unwrap_or_default(), text: s(t, "text").unwrap_or_default(), at: t["at"].as_u64().unwrap_or(0) as u128, shown: s(t, "shown") }).collect(),
                 state,
                 note,
                 stop: Arc::new(AtomicBool::new(false)),
@@ -103,7 +105,7 @@ fn save(cs: &[Conv]) {
         .iter()
         .map(|c| json!({ "id": c.id, "agent": c.agent, "goal": c.goal, "relay_from": c.relay_from, "channel": c.channel, "cwd": c.cwd,
             "session": c.session, "state": c.state, "note": c.note,
-            "turns": c.turns.iter().map(|t| json!({ "who": t.who, "text": t.text, "at": t.at as u64 })).collect::<Vec<_>>() }))
+            "turns": c.turns.iter().map(|t| json!({ "who": t.who, "text": t.text, "at": t.at as u64, "shown": t.shown })).collect::<Vec<_>>() }))
         .collect();
     let _ = fs::write(store(), serde_json::to_string_pretty(&v).unwrap_or_default());
 }
@@ -193,6 +195,8 @@ pub struct Cli {
     pub agent: String,
     pub cwd: PathBuf,
     pub session: Option<String>,
+    /// A relay reviewer reads and answers; it doesn't change the other agent's work.
+    pub read_only: bool,
 }
 
 fn newest_since(agent: &str, since: u128, cwd: &Path) -> Option<PathBuf> {
@@ -214,15 +218,17 @@ impl Channel for Cli {
                 c = Command::new("codex");
                 c.arg("exec");
                 if let Some(id) = &self.session {
-                    c.args(["resume", id.as_str()]);
+                    // `resume` has no -s; without this it continues read-only and can't edit.
+                    let mode = if self.read_only { "read-only" } else { "workspace-write" };
+                    c.args(["resume", "-c", &format!("sandbox_mode=\"{mode}\"")]).arg(id);
                 } else {
-                    c.args(["-s", "workspace-write"]);
+                    c.args(["-s", if self.read_only { "read-only" } else { "workspace-write" }]);
                 }
                 c.args(["--skip-git-repo-check", "-o"]).arg(&out_file).arg(message);
             }
             "claude" => {
                 c = Command::new("claude");
-                c.args(["-p", message, "--output-format", "json", "--model", "sonnet", "--permission-mode", "acceptEdits"]);
+                c.args(["-p", message, "--output-format", "json", "--model", "sonnet", "--permission-mode", if self.read_only { "plan" } else { "acceptEdits" }]);
                 if let Some(id) = &self.session {
                     c.args(["--resume", id.as_str()]);
                 }
@@ -232,7 +238,7 @@ impl Channel for Cli {
                 if let Some(id) = &self.session {
                     c.args(["-r", id.as_str()]);
                 }
-                c.args(["-p", message, "--mode", "auto", "--sandbox", "--print-timeout", "900s"]);
+                c.args(["-p", message, "--mode", if self.read_only { "plan" } else { "auto" }, "--sandbox", "--print-timeout", "900s"]);
             }
         }
         c.current_dir(&self.cwd);
@@ -323,7 +329,10 @@ pub struct Verdict {
 /// The reply says it needs a person: a permission or approval it can't get on its own.
 pub fn needs_permission(reply: &str) -> bool {
     let r = reply.to_lowercase();
-    ["permission denied", "requires approval", "need your approval", "needs your approval", "approve this", "grant permission", "was blocked by the sandbox"]
+    [
+        "permission denied", "requires approval", "need your approval", "needs your approval", "approve this", "grant permission",
+        "was blocked by the sandbox", "sandbox rejected", "rejected the approval", "workspace is read-only", "read-only sandbox",
+    ]
         .iter()
         .any(|w| r.contains(w))
 }
@@ -373,7 +382,11 @@ pub fn run_loop(id: u32, first: String, mut ch: Box<dyn Channel>, judge: Judge) 
         let m = msg.clone();
         let w = who.clone();
         update(id, |c| {
-            c.turns.push(Turn { who: w, text: m, at: now_ms() });
+            let shown = (w == "you" && m != c.goal).then(|| match &c.relay_from {
+                Some(f) => format!("{}\n\n+ {}'s last answer and the changes in its folder", c.goal, label(f)),
+                None => c.goal.clone(),
+            });
+            c.turns.push(Turn { who: w, text: m, at: now_ms(), shown });
             c.state = "waiting".into();
         });
         let r = ch.deliver(&msg);
@@ -389,7 +402,7 @@ pub fn run_loop(id: u32, first: String, mut ch: Box<dyn Channel>, judge: Judge) 
         let agent = convs().lock().unwrap().iter().find(|c| c.id == id).map(|c| c.agent.clone()).unwrap_or_default();
         let rp = reply.clone();
         update(id, |c| {
-            c.turns.push(Turn { who: c.agent.clone(), text: rp, at: now_ms() });
+            c.turns.push(Turn { who: c.agent.clone(), text: rp, at: now_ms(), shown: None });
             if session.is_some() {
                 c.session = session;
             }
@@ -460,7 +473,8 @@ pub fn address(text: &str) -> Option<(String, Option<String>, String)> {
         return None;
     };
     let rest: String = t.split_whitespace().skip(rest_at).collect::<Vec<_>>().join(" ");
-    let rest = rest.trim_start_matches(|c: char| c == ',' || c == ':').trim().to_string();
+    let rest = rest.trim_start_matches(|c: char| c == ',' || c == ':').trim();
+    let rest = rest.strip_prefix("to ").unwrap_or(rest).to_string();
     let from = words[rest_at..].iter().filter_map(|w| name(w)).find(|a| *a != agent).map(String::from);
     Some((agent.to_string(), from, if rest.is_empty() { t.to_string() } else { rest }))
 }
@@ -502,7 +516,30 @@ pub fn start(text: &str, repo: Option<&str>) -> Value {
     };
     let mut first = goal.clone();
     let mut dir: Option<String> = repo.map(String::from);
-    if let Some(f) = &from {
+    let mut read_only = false;
+    if from.is_some() {
+        let g = goal.to_lowercase();
+        read_only = ["review", "check", "look at", "explain", "what do you think", "critique"].iter().any(|w| g.contains(w))
+            && !["fix", "apply", "change", "implement"].iter().any(|w| g.contains(w));
+    }
+    // What another agent said in a conversation here comes first (its newest log might be
+    // an unrelated session).
+    let mine = from.as_ref().and_then(|f| {
+        convs().lock().unwrap().iter().rev().find(|c| &c.agent == f && c.turns.iter().any(|t| &t.who == f)).map(|c| {
+            (c.turns.iter().rev().find(|t| &t.who == f).map(|t| t.text.clone()).unwrap_or_default(), c.cwd.clone())
+        })
+    });
+    if let (Some(f), Some((reply, cwd))) = (&from, mine) {
+        let diff = cwd.as_deref().map(diff_of).unwrap_or_default();
+        first = format!(
+            "{goal}\n\n{} worked in {}. Its last answer:\n{}\n\nThe changes there now:\n```diff\n{}\n```",
+            label(f),
+            cwd.clone().unwrap_or_else(|| "an unknown folder".into()),
+            crate::help::short_text(&reply, 3000),
+            diff
+        );
+        dir = cwd.or(dir);
+    } else if let Some(f) = &from {
         let Some((p, s)) = watch::candidates(f, 1).into_iter().next().map(|p| { let s = watch::parse(f, &fs::read_to_string(&p).unwrap_or_default()); (p, s) }) else {
             return json!({ "ok": false, "error": format!("I found no {} session to pass on.", label(f)) });
         };
@@ -524,12 +561,12 @@ pub fn start(text: &str, repo: Option<&str>) -> Value {
         return json!({ "ok": false, "error": format!("I don't know which folder {} should work in. Pick a repo first.", label(&agent)) });
     };
     // Continue that session if it is in this folder; a relay reviewer starts fresh there.
-    let session = if from.is_some() { None } else { picked.as_ref().filter(|(_, s)| s.cwd.as_deref().map(|c| same_dir(c, &cwd)).unwrap_or(false)).and_then(|(p, _)| session_id(&agent, p)) };
+    let session = if read_only { None } else { picked.as_ref().filter(|(_, s)| s.cwd.as_deref().map(|c| same_dir(c, &cwd)).unwrap_or(false)).and_then(|(p, _)| session_id(&agent, p)) };
     let ide = agent == "gemini" && picked.as_ref().map(|(p, _)| is_ide(p)).unwrap_or(false) && session.is_some();
     let channel: Box<dyn Channel> = if ide {
         Box::new(Window { agent: agent.clone(), log: picked.as_ref().map(|(p, _)| p.clone()) })
     } else {
-        Box::new(Cli { agent: agent.clone(), cwd: PathBuf::from(&cwd), session: session.clone() })
+        Box::new(Cli { agent: agent.clone(), cwd: PathBuf::from(&cwd), session: session.clone(), read_only })
     };
     let id = begin(&agent, &goal, from, if ide { "window" } else { "cli" }, Some(cwd), session);
     std::thread::spawn(move || run_loop(id, first, channel, Box::new(haiku)));
@@ -589,11 +626,35 @@ pub fn list_json() -> Value {
                     "id": c.id, "agent": c.agent, "goal": c.goal, "relay_from": c.relay_from, "channel": c.channel,
                     "state": c.state, "note": c.note, "max_turns": MAX_TURNS,
                     "replies": c.turns.iter().filter(|t| t.who != "you" && t.who != "halo").count(),
-                    "turns": c.turns.iter().map(|t| json!({ "who": t.who, "text": t.text, "at": t.at })).collect::<Vec<_>>(),
+                    "turns": c.turns.iter().map(|t| json!({ "who": t.who, "text": t.text, "at": t.at, "shown": t.shown.clone().unwrap_or_else(|| plain(&t.text)) })).collect::<Vec<_>>(),
                 })
             })
             .collect(),
     )
+}
+
+/// Markdown for the panel's plain text: `[todo.py](file:///…)` → `todo.py`, no `**`.
+pub fn plain(md: &str) -> String {
+    let mut out = String::new();
+    let mut rest = md;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        if let (Some(close), Some(first)) = (after.find("]("), after.find(']')) {
+            if close == first {
+                let tail = &after[close + 2..];
+                if let Some(end) = tail.find(')') {
+                    out.push_str(&rest[..open]);
+                    out.push_str(&after[..close]);
+                    rest = &tail[end + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push_str(&rest[..=open]);
+        rest = after;
+    }
+    out.push_str(rest);
+    out.replace("**", "")
 }
 
 #[cfg(test)]
@@ -652,7 +713,7 @@ mod tests {
         let id = begin("gemini", "x", None, "cli", None, None);
         run_loop(id, "x".into(), ch, judge_seq(vec![r#"{"done":false,"asks_person":true,"why":"It asks which database."}"#]));
         assert_eq!(get(id).unwrap().state, "needs_you");
-        let (ch, got) = mock(vec![Ok("Permission denied: I need your approval to run this.")]);
+        let (ch, got) = mock(vec![Ok("The read-only sandbox rejected the approval request to edit `todo.py`.")]);
         let id = begin("codex", "x", None, "cli", None, None);
         run_loop(id, "x".into(), ch, judge_seq(vec![]));
         assert_eq!(get(id).unwrap().state, "needs_you");
@@ -675,9 +736,15 @@ mod tests {
     }
 
     #[test]
+    fn plain_text() {
+        assert_eq!(plain("Fixed **all** in [todo.py](file:///x/todo.py#L1-L3): ok [sic]"), "Fixed all in todo.py: ok [sic]");
+    }
+
+    #[test]
     fn addressing() {
+        assert_eq!(address("@Gemini fix what Claude found"), Some(("gemini".into(), Some("claude".into()), "fix what Claude found".into())));
         assert_eq!(address("@codex add a --json flag"), Some(("codex".into(), None, "add a --json flag".into())));
-        assert_eq!(address("Ask Claude to review Gemini's change"), Some(("claude".into(), Some("gemini".into()), "to review Gemini's change".into())));
+        assert_eq!(address("Ask Claude to review Gemini's change"), Some(("claude".into(), Some("gemini".into()), "review Gemini's change".into())));
         assert_eq!(address("Gemini: run the tests"), Some(("gemini".into(), None, "run the tests".into())));
         assert_eq!(address("don't touch package.json"), None);
         assert_eq!(address("use pnpm, not npm"), None);
