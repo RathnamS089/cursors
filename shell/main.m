@@ -13,6 +13,7 @@ static NSString *const kAgents[] = {@"claude", @"codex", @"gemini"};
 static NSString *AgentLabel(NSString *a) {
   if ([a isEqual:@"claude"]) return @"Claude";
   if ([a isEqual:@"codex"]) return @"Codex";
+  if ([a isEqual:@"claude-app"]) return @"Claude app";
   return @"Gemini";
 }
 
@@ -107,6 +108,7 @@ static NSColor *AgentColor(NSString *agent) {
   if ([agent isEqual:@"codex"]) return Hex(0x2979FF, 1);
   if ([agent isEqual:@"claude"]) return Hex(0xFF6D00, 1);
   if ([agent isEqual:@"gemini"]) return Hex(0x00E676, 1);
+  if ([agent isEqual:@"claude-app"]) return Hex(0xE040FB, 1);
   return Hex(0xFFD600, 1);
 }
 
@@ -145,7 +147,7 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
       [roots addObject:sp];
     }
   }
-  NSArray *order = @[ @"agent.codex", @"agent.claude", @"agent.gemini" ];
+  NSArray *order = @[ @"agent.codex", @"agent.claude", @"agent.claude-app", @"agent.gemini" ];
   [roots sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
     NSUInteger ia = [order indexOfObject:a[@"label"]], ib = [order indexOfObject:b[@"label"]];
     if (ia != ib) return ia < ib ? NSOrderedAscending : NSOrderedDescending;
@@ -257,6 +259,7 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
     BOOL goal = [kind isEqual:@"goal"];
     if (goal) base = err ? Hex(0xFF5252, 1) : Hex(0xFFD600, 1);
     NSString *sym = goal ? @"flag.fill"
+                  : [kind isEqual:@"screen"] ? @"eye"
                   : [kind isEqual:@"model"] ? @"cpu"
                   : [kind isEqual:@"tool"] ? @"wrench.and.screwdriver"
                   : [kind isEqual:@"io"]   ? @"doc.text"
@@ -518,6 +521,9 @@ static NSAttributedString *PillTitle(NSString *label, BOOL chevron) {
   CGFloat w = ceil(s.width) + self.padX * 2;
   return NSMakeSize(self.maxWidth > 0 ? MIN(w, self.maxWidth) : w, self.height);
 }
+// The drawn pill is the frame, so layout must size the frame itself: no alignment insets
+// (NSButton adds some around images, which made icon pills taller than the rail).
+- (NSEdgeInsets)alignmentRectInsets { return NSEdgeInsetsZero; }
 - (NSRect)focusRingMaskBounds { return self.bounds; }
 - (void)drawFocusRingMask {
   CGFloat r = self.bounds.size.height / 2;
@@ -865,7 +871,7 @@ static NSInteger ScopeIndex(NSString *s) {
   return 0;
 }
 
-@interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@interface App : NSObject <NSApplicationDelegate, NSMenuDelegate, NSTextFieldDelegate>
 @property NSStatusItem *item;
 @property FXPanel *panel;
 @property NSTextField *status;
@@ -878,6 +884,12 @@ static NSInteger ScopeIndex(NSString *s) {
 @property NSDictionary *watchSnap;
 @property NSString *watchSig;
 @property BOOL watchBusy, watchRepoOnly;
+// Help: suggestion cards (kept across refreshes so typing in one is never lost), the person's
+// edits to their messages, and notes such as "allow typing in Freefall".
+@property NSStackView *suggestBox;
+@property NSString *suggestSig;
+@property NSMutableDictionary<NSNumber *, NSString *> *edits, *suggestNotes;
+@property NSMutableDictionary<NSNumber *, NSArray *> *goalAgents;
 @property BOOL snapshotting;  // `--snapshot`: building views for the layout check only
 @property NSStackView *results;
 @property NSScrollView *scroll;
@@ -912,6 +924,9 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
   gApp = self;
   self.spoken = [NSMutableSet set];
+  self.edits = [NSMutableDictionary dictionary];
+  self.suggestNotes = [NSMutableDictionary dictionary];
+  self.goalAgents = [NSMutableDictionary dictionary];
   self.agentsOn = [NSMutableSet setWithObjects:@"claude", @"codex", @"gemini", nil];
   self.voice = [[AVSpeechSynthesizer alloc] init];
   self.version = -1;
@@ -1448,6 +1463,8 @@ static NSView *FlexSpace(void) {
     self.traceCard.hidden = YES;
     self.traceView.trace = @{};
     self.watchSig = nil;
+    self.suggestSig = nil;
+    [self.suggestBox removeFromSuperview];
     [self render];
     if (watch) [self pollWatch];
   }
@@ -1724,13 +1741,33 @@ static NSString *Names(NSArray *paths) {
   if (![self.mode isEqual:@"watch"] || self.watchBusy || self.snapshotting || !self.panel.isVisible) return;
   self.watchBusy = YES;
   NSString *repo = self.watchRepoOnly ? ([self repoPath] ?: @"") : @"";
+  NSString *front = [self frontAppJSON];
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    // The core checks the screen only every few seconds, and only for an agent's window.
+    if (front) fx_free(fx_watch_screen(front.UTF8String));
     NSDictionary *w = Core(fx_watch(repo.fileSystemRepresentation));
     dispatch_async(dispatch_get_main_queue(), ^{
       self.watchBusy = NO;
       if ([self.mode isEqual:@"watch"]) [self applyWatch:w];
     });
   });
+}
+
+// The app in front (not Halo itself) and its front window's title, when macOS shares it.
+- (NSString *)frontAppJSON {
+  NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+  if (!app || [app isEqual:NSRunningApplication.currentApplication]) return nil;
+  NSString *title = @"";
+  CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+  for (NSDictionary *win in (__bridge NSArray *)list) {
+    if ([win[(id)kCGWindowOwnerPID] intValue] == app.processIdentifier && [win[(id)kCGWindowLayer] intValue] == 0) {
+      title = [win[(id)kCGWindowName] isKindOfClass:NSString.class] ? win[(id)kCGWindowName] : @"";
+      break;
+    }
+  }
+  if (list) CFRelease(list);
+  NSDictionary *d = @{@"bundle" : app.bundleIdentifier ?: @"", @"name" : app.localizedName ?: @"", @"title" : title};
+  return [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:d options:0 error:nil] encoding:NSUTF8StringEncoding];
 }
 
 - (void)applyWatch:(NSDictionary *)w {
@@ -1770,17 +1807,29 @@ static NSString *Names(NSArray *paths) {
       if (shared.count) [parts addObject:[NSString stringWithFormat:@"Shared: %@", Names(shared)]];
       files = [parts componentsJoinedByString:@" · "];
     }
+    long sent = [a[@"sent"] longValue], dismissed = [a[@"dismissed"] longValue];
+    if (sent || dismissed) [tok appendFormat:@" · %ld sent · %ld dismissed", sent, dismissed];
+    if ([a[@"agent"] isEqual:@"claude-app"]) {
+      // No log: only what the screen showed.
+      tok = [NSMutableString stringWithFormat:@"seen on screen only · %@", Ago(a[@"last_event_ago_s"])];
+      if (sent || dismissed) [tok appendFormat:@" · %ld sent · %ld dismissed", sent, dismissed];
+      files = @"No log to read: the desktop app keeps none";
+    }
     NSString *model = [a[@"model"] isKindOfClass:NSString.class] ? a[@"model"] : @"";
     NSArray *lines = @[ a[@"agent"], head, tok, work, files, @(stuck != nil), model ];
     [agentLines addObject:lines];
     [sig addObject:lines];
   }
   [sig addObject:goals];
+  NSString *screenNote = [w[@"screen"][@"note"] isKindOfClass:NSString.class] ? w[@"screen"][@"note"] : nil;
+  [sig addObject:screenNote ?: @""];
+  [self renderSuggestions:w[@"suggestions"] ?: @[]];
   NSString *signature = [sig description];
   if ([signature isEqual:self.watchSig]) return;
   self.watchSig = signature;
 
-  for (NSView *v in [self.results.arrangedSubviews copy]) [v removeFromSuperview];
+  for (NSView *v in [self.results.arrangedSubviews copy])
+    if (v != self.suggestBox) [v removeFromSuperview];
 
   // Goals.
   NSMutableArray *gv = [NSMutableArray array];
@@ -1802,14 +1851,18 @@ static NSString *Names(NSArray *paths) {
                                                 hits.count ? [NSString stringWithFormat:@"broken %lu×", (unsigned long)hits.count]
                                                 : checkable ? @"checking the logs" : @"not checkable from logs; shown on the timeline"];
     NSTextField *metaL = Line(meta, 11, NSFontWeightRegular, 0.6);
-    PillButton *copy = SmallPill(@"Copy message", @"doc.on.doc", self, @selector(copyGoal:));
+    PillButton *send = SmallPill(@"Send", @"paperplane", self, @selector(sendGoal:));
+    send.tag = [g[@"id"] integerValue];
+    send.toolTip = @"Type it into the agent's window through Freefall, then press Return";
+    self.goalAgents[@(send.tag)] = @[ g[@"text"], to ?: @[] ];
+    PillButton *copy = SmallPill(@"Copy", @"doc.on.doc", self, @selector(copyGoal:));
     copy.toolTip = @"Copy it to paste into the agent";
     copy.identifier = g[@"text"];
     PillButton *rm = SmallPill(nil, @"xmark", self, @selector(removeGoal:));
     rm.tag = [g[@"id"] integerValue];
     rm.accessibilityLabel = [NSString stringWithFormat:@"Remove goal: %@", g[@"text"]];
     rm.toolTip = @"Remove this goal";
-    NSStackView *row = Row(@[ metaL, FlexSpace(), copy, rm ]);
+    NSStackView *row = Row(@[ metaL, FlexSpace(), send, copy, rm ]);
     NSMutableArray *items = [NSMutableArray arrayWithObjects:text, row, nil];
     // One line per agent and step: "Codex broke it 3×: npm test (latest 2m ago)".
     NSMutableArray *keys = [NSMutableArray array];
@@ -1846,9 +1899,13 @@ static NSString *Names(NSArray *paths) {
                                                                     : @"AGENTS · FROM THEIR SESSION LOGS, READ-ONLY", 10, NSFontWeightSemibold, 0.55);
   aTitle.selectable = NO;
   [av addObject:aTitle];
+  if (screenNote) {
+    NSTextField *sn = Line(screenNote, 11, NSFontWeightRegular, 0.6);
+    [av addObject:sn];
+  }
   if (!agentLines.count)
     [av addObject:Label(@"No Claude Code, Codex or Gemini sessions in the last day. Start one in its terminal or app and it shows up here.", 12, NSFontWeightRegular, 0.8)];
-  NSArray *order = @[ @"codex", @"claude", @"gemini" ];
+  NSArray *order = @[ @"codex", @"claude", @"claude-app", @"gemini" ];
   [agentLines sortUsingComparator:^NSComparisonResult(NSArray *x, NSArray *y) {
     return [@([order indexOfObject:x[0]]) compare:@([order indexOfObject:y[0]])];
   }];
@@ -1856,7 +1913,7 @@ static NSString *Names(NSArray *paths) {
   for (NSArray *l in agentLines) {
     NSTextField *name = Line(AgentLabel(l[0]), 12, NSFontWeightSemibold, 1);
     name.textColor = AgentColor(l[0]);
-    [name.widthAnchor constraintEqualToConstant:64].active = YES;
+    [name.widthAnchor constraintEqualToConstant:72].active = YES;
     NSTextField *state = Line(l[1], 12, NSFontWeightMedium, 0.95);
     if ([l[5] boolValue]) state.textColor = Hex(0xFF8A80, 1);
     NSTextField *tok = Line(l[2], 11, NSFontWeightRegular, 0.75);
@@ -1879,9 +1936,151 @@ static NSString *Names(NSArray *paths) {
   }
   NSView *aCard = Card(av, kGap + 4);
   for (NSView *v in av)
-    if ([v isKindOfClass:NSStackView.class]) [v.widthAnchor constraintEqualToAnchor:aCard.widthAnchor constant:-2 * kInset].active = YES;
+    if ([v isKindOfClass:NSStackView.class] || v.class == NSTextField.class) [v.widthAnchor constraintEqualToAnchor:aCard.widthAnchor constant:-2 * kInset].active = YES;
   [self.results addArrangedSubview:aCard];
   [aCard.widthAnchor constraintEqualToAnchor:self.results.widthAnchor].active = YES;
+}
+
+// Suggestion cards, above the goals. Rebuilt only when a suggestion comes, goes or changes,
+// so an edit in progress is never wiped; the person's edits are kept by id.
+- (void)renderSuggestions:(NSArray *)list {
+  if (!self.suggestBox) {
+    self.suggestBox = [[NSStackView alloc] init];
+    self.suggestBox.orientation = NSUserInterfaceLayoutOrientationVertical;
+    self.suggestBox.alignment = NSLayoutAttributeLeading;
+    self.suggestBox.spacing = kGap;
+    self.suggestBox.detachesHiddenViews = YES;
+  }
+  if (self.suggestBox.superview != self.results) {
+    [self.results insertArrangedSubview:self.suggestBox atIndex:0];
+    [self.suggestBox.widthAnchor constraintEqualToAnchor:self.results.widthAnchor].active = YES;
+  }
+  NSString *sig = [NSString stringWithFormat:@"%@%@", list, self.suggestNotes];
+  if ([sig isEqual:self.suggestSig]) return;
+  self.suggestSig = sig;
+  for (NSView *v in [self.suggestBox.arrangedSubviews copy]) [v removeFromSuperview];
+  self.suggestBox.hidden = list.count == 0;
+  for (NSDictionary *sg in list) {
+    NSNumber *sid = sg[@"id"];
+    NSString *agent = sg[@"agent"], *state = sg[@"state"];
+    NSMutableArray *v = [NSMutableArray array];
+    NSTextField *title = Line([NSString stringWithFormat:@"%@ %@", AgentLabel(agent), sg[@"reason"]], 13, NSFontWeightSemibold, 1);
+    title.textColor = AgentColor(agent);
+    [v addObject:title];
+    if ([state isEqual:@"thinking"]) {
+      [v addObject:Label(@"Looking into it…", 12, NSFontWeightRegular, 0.7)];
+    } else {
+      NSTextField *diag = Label(sg[@"diagnosis"], 12, NSFontWeightRegular, [state isEqual:@"failed"] ? 0.7 : 0.9);
+      [v addObject:diag];
+    }
+    if ([state isEqual:@"ready"]) {
+      NSTextField *msg = [NSTextField textFieldWithString:self.edits[sid] ?: sg[@"message"]];
+      msg.font = [NSFont systemFontOfSize:12];
+      msg.usesSingleLineMode = NO;
+      msg.cell.wraps = YES;
+      msg.cell.scrollable = NO;
+      msg.lineBreakMode = NSLineBreakByWordWrapping;
+      msg.bezelStyle = NSTextFieldRoundedBezel;
+      msg.tag = sid.integerValue;
+      msg.delegate = self;
+      msg.accessibilityLabel = @"Message to send";
+      [msg.heightAnchor constraintEqualToConstant:48].active = YES;
+      [v addObject:msg];
+      PillButton *send = SmallPill(@"Send", @"paperplane.fill", self, @selector(sendSuggestion:));
+      send.fill = NSColor.controlAccentColor;
+      send.stroke = nil;
+      send.contentTintColor = NSColor.whiteColor;
+      send.tag = sid.integerValue;
+      send.identifier = agent;
+      send.toolTip = [NSString stringWithFormat:@"Type this into %@'s window through Freefall, then press Return", AgentLabel(agent)];
+      PillButton *copy = SmallPill(@"Copy", @"doc.on.doc", self, @selector(copySuggestion:));
+      copy.tag = sid.integerValue;
+      copy.identifier = sg[@"message"];
+      PillButton *dis = SmallPill(@"Dismiss", nil, self, @selector(dismissSuggestion:));
+      dis.tag = sid.integerValue;
+      NSString *note = self.suggestNotes[sid];
+      NSStackView *row = Row(@[ send, copy, dis, FlexSpace() ]);
+      [v addObject:row];
+      NSTextField *hint = Label(note ?: @"Nothing is typed until you click Send.", 11, NSFontWeightRegular, note ? 1 : 0.55);
+      if (note) {
+        hint.textColor = Hex(0xFFD180, 1);
+        [v addObject:hint];
+      } else {
+        hint.selectable = NO;
+        [row insertArrangedSubview:Line(@"Nothing is typed until you click Send.", 11, NSFontWeightRegular, 0.55) atIndex:3];
+      }
+    } else {
+      PillButton *dis = SmallPill(@"Dismiss", nil, self, @selector(dismissSuggestion:));
+      dis.tag = sid.integerValue;
+      [v addObject:dis];
+    }
+    NSView *card = Card(v, kGap);
+    card.layer.borderColor = [AgentColor(agent) colorWithAlphaComponent:0.55].CGColor;
+    for (NSView *x in v)
+      if ([x isKindOfClass:NSStackView.class] || x.class == NSTextField.class) [x.widthAnchor constraintEqualToAnchor:card.widthAnchor constant:-2 * kInset].active = YES;
+    [self.suggestBox addArrangedSubview:card];
+    [card.widthAnchor constraintEqualToAnchor:self.suggestBox.widthAnchor].active = YES;
+  }
+}
+
+- (void)controlTextDidChange:(NSNotification *)n {
+  NSTextField *f = n.object;
+  if (f.tag > 0) self.edits[@(f.tag)] = f.stringValue;
+}
+
+- (void)copyText:(NSString *)t {
+  [NSPasteboard.generalPasteboard clearContents];
+  [NSPasteboard.generalPasteboard setString:t forType:NSPasteboardTypeString];
+}
+
+// Send: the only path that types anywhere, and only from this click.
+- (void)sendText:(NSString *)text agents:(NSArray *)agents suggestion:(NSNumber *)sid {
+  NSMutableDictionary *req = [@{@"text" : text, @"agents" : agents} mutableCopy];
+  if (sid) req[@"suggestion"] = sid;
+  NSString *json = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
+  [self setStatusText:@"Sending through Freefall…"];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSDictionary *r = Core(fx_watch_send(json.UTF8String));
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if ([r[@"ok"] boolValue]) {
+        [self setStatusText:[NSString stringWithFormat:@"Typed it into %@ (%@).", AgentLabel(r[@"agent"]), r[@"app"]]];
+        if (sid) [self.edits removeObjectForKey:sid];
+      } else {
+        if ([r[@"copy"] boolValue]) [self copyText:text];
+        [self setStatusText:r[@"error"]];
+        if (sid && [r[@"consent"] boolValue]) self.suggestNotes[sid] = @"Allow Halo to type in Freefall: open Freefall and turn on Drive. I copied the message for now.";
+      }
+      self.watchSig = nil;
+      self.suggestSig = nil;
+      [self pollWatch];
+    });
+  });
+}
+
+- (void)sendSuggestion:(NSButton *)b {
+  NSNumber *sid = @(b.tag);
+  NSString *text = self.edits[sid];
+  if (!text) {
+    for (NSDictionary *sg in self.watchSnap[@"suggestions"]) if ([sg[@"id"] isEqual:sid]) text = sg[@"message"];
+  }
+  if (text.length) [self sendText:text agents:@[ b.identifier ] suggestion:sid];
+}
+
+- (void)copySuggestion:(NSButton *)b {
+  [self copyText:self.edits[@(b.tag)] ?: b.identifier];
+  [self setStatusText:@"Copied. Paste it into the agent's prompt."];
+}
+
+- (void)dismissSuggestion:(NSButton *)b {
+  fx_watch_dismiss((unsigned int)b.tag);
+  [self.edits removeObjectForKey:@(b.tag)];
+  self.watchSig = nil;
+  [self pollWatch];
+}
+
+- (void)sendGoal:(NSButton *)b {
+  NSArray *g = self.goalAgents[@(b.tag)];
+  if (g) [self sendText:g[0] agents:g[1] suggestion:nil];
 }
 
 - (void)addGoal:(NSString *)text {
@@ -1901,8 +2100,7 @@ static NSString *Names(NSArray *paths) {
 }
 
 - (void)copyGoal:(NSButton *)b {
-  [NSPasteboard.generalPasteboard clearContents];
-  [NSPasteboard.generalPasteboard setString:b.identifier forType:NSPasteboardTypeString];
+  [self copyText:b.identifier];
   [self setStatusText:@"Copied. Paste it into the agent's prompt."];
 }
 
@@ -1921,6 +2119,9 @@ static NSString *Names(NSArray *paths) {
   gApp = self;
   self.snapshotting = YES;
   self.spoken = [NSMutableSet set];
+  self.edits = [NSMutableDictionary dictionary];
+  self.suggestNotes = [NSMutableDictionary dictionary];
+  self.goalAgents = [NSMutableDictionary dictionary];
   self.agentsOn = [NSMutableSet setWithObjects:@"claude", @"codex", @"gemini", nil];
   NSDictionary *ready = @{@"claude" : @"ready", @"codex" : @"ready", @"gemini" : @"ready"};
   NSDictionary *fixJob = @{
@@ -1944,12 +2145,14 @@ static NSString *Names(NSArray *paths) {
 
   NSArray *shots = @[
     @[ @"1-fix-empty", @"fix", @720 ], @[ @"2-fix-results", @"fix", @720 ], @[ @"3-talk", @"talk", @720 ],
-    @[ @"4-watch", @"watch", @900 ], @[ @"5-watch-typed", @"watch", @900 ],
+    @[ @"4-watch", @"watch", @900 ], @[ @"5-watch-typed", @"watch", @900 ], @[ @"6-watch-scrolled", @"watch", @900 ],
   ];
   for (NSArray *shot in shots) {
     NSString *name = shot[0];
     snap[@"jobs"] = [name hasPrefix:@"2"] ? @[ fixJob ] : [name hasPrefix:@"3"] ? @[ talkJob ] : @[];
     self.watchSig = nil;
+    self.suggestSig = nil;
+    if ([name hasSuffix:@"typed"]) self.suggestNotes[@1] = @"Allow Halo to type in Freefall: open Freefall and turn on Drive. I copied the message for now.";
     [self switchMode:shot[1]];
     [self.panel setFrame:NSMakeRect(0, 0, 576, [shot[2] doubleValue]) display:NO];
     if ([shot[1] isEqual:@"watch"]) {
@@ -1966,6 +2169,12 @@ static NSString *Names(NSArray *paths) {
     if (!self.traceCard.hidden) {
       [self.traceView setFrameSize:NSMakeSize(self.traceScroll.contentSize.width, self.traceView.contentHeight)];
       [v layoutSubtreeIfNeeded];
+    }
+    if ([name hasSuffix:@"scrolled"]) {
+      // The stats card and the lower lanes (Claude app, Gemini).
+      NSView *doc = self.scroll.documentView;
+      [doc scrollPoint:NSMakePoint(0, NSMaxY(doc.bounds))];
+      [self.traceView scrollPoint:NSMakePoint(0, NSMaxY(self.traceView.bounds))];
     }
     [v displayIfNeeded];
     NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];

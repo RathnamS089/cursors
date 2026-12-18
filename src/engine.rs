@@ -24,6 +24,13 @@ pub struct Config {
     pub repo: Option<String>,
     pub gemini_model: String,
     pub gemini_models: Vec<String>,
+    /// Watch: seconds between screen checks through Freefall (0 turns them off).
+    #[serde(default = "default_screen_secs")]
+    pub watch_screen_secs: u64,
+}
+
+fn default_screen_secs() -> u64 {
+    5
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -147,7 +154,7 @@ fn load_config() -> Config {
     let mut c: Config = std::fs::read_to_string(config_file())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+        .unwrap_or_else(|| Config { watch_screen_secs: default_screen_secs(), ..Default::default() });
     if c.gemini_models.is_empty() {
         c.gemini_models = agents::DEFAULT_GEMINI_MODELS.iter().map(|s| s.to_string()).collect();
     }
@@ -582,6 +589,14 @@ pub fn snapshot() -> Value {
         "freefall": freefall::freefall_bin().is_some(),
         "jobs": e.jobs,
     })
+}
+
+pub fn watch_screen_secs() -> u64 {
+    engine().lock().unwrap().config.watch_screen_secs
+}
+
+pub fn configured_repo() -> Option<String> {
+    engine().lock().unwrap().config.repo.clone()
 }
 
 pub fn set_gemini_model(m: &str) {

@@ -81,6 +81,10 @@ pub struct Session {
     /// The agent finished its turn (answered, task complete); false while it is working.
     pub idle: bool,
     pub last_event: u128,
+    /// The screen shows this agent asking the person (an approval prompt).
+    pub screen_wait: bool,
+    /// When the screen last showed this agent with an error (ms).
+    pub screen_error_at: Option<u128>,
 }
 
 impl Session {
@@ -810,7 +814,9 @@ fn state(s: &Session, now: u128) -> (String, Option<String>) {
         .max_by_key(|(_, n)| **n)
         .map(|(c, n)| format!("`{}` failed {n}×", short(c, 36)))
         .or_else(|| (!s.idle && open.is_none() && since > STALL_MS && since < GONE_MS).then(|| format!("no progress for {} min", since / 60_000)));
-    let st = if let Some(o) = open {
+    let st = if s.screen_wait {
+        "waiting on you (prompt on screen)".to_string()
+    } else if let Some(o) = open {
         let age = now.saturating_sub(o.start);
         match o.kind {
             "wait" => "waiting on you".to_string(),
@@ -835,8 +841,34 @@ fn state(s: &Session, now: u128) -> (String, Option<String>) {
 /// Everything Watch shows: a trace in the timeline's format (one root span per agent lane,
 /// steps under it, each step marked same/different) and per-agent stats.
 pub fn snapshot(repo: Option<&str>, now: u128) -> Value {
-    let sessions: Vec<Session> = sessions(repo).into_iter().filter(|s| now.saturating_sub(s.last_event) < 24 * 60 * 60 * 1000).collect();
-    build(&sessions, &current_goals(), now)
+    let mut sessions: Vec<Session> = sessions(repo).into_iter().filter(|s| now.saturating_sub(s.last_event) < 24 * 60 * 60 * 1000).collect();
+    let note = crate::help::merge_screen(&mut sessions, now);
+    let mut v = build(&sessions, &current_goals(), now);
+    crate::help::consider(&v);
+    add_help(&mut v, note);
+    v
+}
+
+/// Agents whose logs moved in the last two minutes, newest first (for telling which terminal
+/// is whose when its title does not say).
+pub fn recent(now: u128) -> Vec<String> {
+    let mut s: Vec<Session> = sessions(None).into_iter().filter(|s| now.saturating_sub(s.last_event) < ACTIVE_MS).collect();
+    s.sort_by(|a, b| b.last_event.cmp(&a.last_event));
+    s.into_iter().map(|s| s.agent).collect()
+}
+
+/// Suggestions, sent/dismissed counts and the screen's note, added to a snapshot.
+fn add_help(v: &mut Value, note: Option<String>) {
+    let (open, sent, dismissed) = crate::help::state();
+    if let Some(agents) = v["agents"].as_array_mut() {
+        for a in agents {
+            let name = a["agent"].as_str().unwrap_or("").to_string();
+            a["sent"] = json!(sent.get(&name).copied().unwrap_or(0));
+            a["dismissed"] = json!(dismissed.get(&name).copied().unwrap_or(0));
+        }
+    }
+    v["suggestions"] = Value::Array(open.iter().map(crate::help::suggestion_json).collect());
+    v["screen"] = json!({ "note": note, "interval_s": crate::engine::watch_screen_secs() });
 }
 
 /// Which steps break which goals: (session index, step index) -> goal ids.
@@ -906,11 +938,11 @@ pub fn build(sessions: &[Session], goals: &[Goal], now: u128) -> Value {
                 "attempt": 1,
             }));
             for (idx, x) in steps {
-                let kind = match x.kind { "think" => "model", "command" | "tool" => "tool", "edit" => "io", _ => "agent" };
+                let kind = match x.kind { "think" => "model", "command" | "tool" => "tool", "edit" => "io", "screen" => "screen", _ => "agent" };
                 let breaks_goal = broken.get(&(i, *idx));
                 let failed = x.ok == Some(false) || breaks_goal.is_some();
                 let mut detail = x.detail.clone();
-                let mut short_detail = None;
+                let mut short_detail = (x.kind == "screen").then_some("on screen");
                 if let Some(ids) = breaks_goal {
                     short_detail = Some("breaks goal");
                     let texts: Vec<String> = goals.iter().filter(|g| ids.contains(&g.id)).map(|g| short(&g.text, 40)).collect();
@@ -953,6 +985,7 @@ pub fn build(sessions: &[Session], goals: &[Goal], now: u128) -> Value {
             "tests_pass": s.tests_pass, "tests_fail": s.tests_fail,
             "commands": s.commands, "errors": s.errors,
             "last_event_ago_s": (now.saturating_sub(s.last_event) / 1000) as u64,
+            "screen_error_at": s.screen_error_at.map(|t| (t / 1000) as u64),
         }));
     }
     json!({
@@ -1036,8 +1069,29 @@ pub fn fixture(now: u128) -> Value {
     (gemini.tokens_in, gemini.tokens_out, gemini.tokens_cached) = (22_000, 2_700, 0);
     gemini.last_event = sec(150);
 
+    // The Claude desktop app: seen on screen only, asking for approval.
+    let mut seen = HashMap::new();
+    seen.insert("claude-app".to_string(), vec![crate::help::Sighting { at: sec(250), what: "approval" }]);
+    let mut sessions = vec![claude, codex, gemini];
+    crate::help::merge(&mut sessions, &seen, now);
+
     let goals = [Goal { id: 1, text: "use pnpm, not npm".into(), agents: vec![], created: sec(5) }];
-    build(&[claude, codex, gemini], &goals, now)
+    let mut v = build(&sessions, &goals, now);
+    v["suggestions"] = json!([{
+        "id": 1, "agent": "codex", "kind": "stuck", "reason": "looks stuck: `npm test` failed 3×", "state": "ready",
+        "diagnosis": "Codex keeps running npm test, but this repo uses pnpm, so the workspace packages never resolve.",
+        "message": "Stop using npm. Run pnpm install, then pnpm test, and fix the first failing test only.",
+        "note": null,
+    }]);
+    if let Some(agents) = v["agents"].as_array_mut() {
+        for a in agents {
+            let n = if a["agent"] == "claude" { 1 } else { 0 };
+            a["sent"] = json!(n);
+            a["dismissed"] = json!(0);
+        }
+    }
+    v["screen"] = json!({ "note": null, "interval_s": 5 });
+    v
 }
 
 #[cfg(test)]
@@ -1204,7 +1258,9 @@ mod tests {
     #[test]
     fn fixture_builds() {
         let v = fixture(parse_time(T).unwrap() + 60 * 60 * 1000);
-        assert_eq!(v["agents"].as_array().unwrap().len(), 3);
+        assert_eq!(v["agents"].as_array().unwrap().len(), 4);
+        assert_eq!(v["agents"][3]["agent"], "claude-app");
+        assert_eq!(v["agents"][3]["state"], "waiting on you (prompt on screen)");
         assert!(v["agents"][1]["stuck"].as_str().unwrap().contains("failed 3×"));
         assert!(!v["goals"][0]["violations"].as_array().unwrap().is_empty());
     }

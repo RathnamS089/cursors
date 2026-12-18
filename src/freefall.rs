@@ -95,3 +95,107 @@ pub fn capture(id: &str) -> Result<(PathBuf, &'static str), String> {
         _ => Err("Could not capture the screen. Allow Halo in System Settings > Privacy & Security > Screen Recording.".into()),
     }
 }
+
+/// A long-lived `freefall mcp` session for Watch: polled every few seconds, so it is started
+/// once and kept, not spawned per call. Frames it returns stay in memory.
+pub struct Mcp {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    rx: mpsc::Receiver<Value>,
+    next: i64,
+}
+
+impl Mcp {
+    pub fn start() -> Result<Mcp, String> {
+        let bin = freefall_bin().ok_or("Freefall isn't installed, so I can't see the screen or type for you.")?;
+        let mut child = Command::new(bin)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("freefall: {e}"))?;
+        let stdin = child.stdin.take().ok_or("freefall: no stdin")?;
+        let stdout = child.stdout.take().ok_or("freefall: no stdout")?;
+        let (tx, rx) = mpsc::channel::<Value>();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if tx.send(v).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let mut m = Mcp { child, stdin, rx, next: 1 };
+        m.request("initialize", json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"halo","version":"0.1"}}), Duration::from_secs(20))?;
+        m.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+        Ok(m)
+    }
+
+    /// Whether the `freefall mcp` process still runs (signal 0 checks without touching it).
+    pub fn pid_alive(&self) -> bool {
+        Command::new("/bin/kill").args(["-0", &self.child.id().to_string()]).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    }
+
+    fn send(&mut self, v: Value) -> Result<(), String> {
+        writeln!(self.stdin, "{v}").and_then(|_| self.stdin.flush()).map_err(|e| e.to_string())
+    }
+
+    fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let id = self.next;
+        self.next += 1;
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok(v) if v["id"].as_i64() == Some(id) => {
+                    if let Some(e) = v.get("error") {
+                        return Err(e["message"].as_str().unwrap_or("Freefall error").to_string());
+                    }
+                    return Ok(v["result"].clone());
+                }
+                Ok(_) => continue,
+                Err(_) => return Err("Freefall did not answer in time".into()),
+            }
+        }
+    }
+
+    /// Call a tool; an `isError` result comes back as Err with its text.
+    pub fn call(&mut self, tool: &str, args: Value, timeout: Duration) -> Result<Value, String> {
+        let r = self.request("tools/call", json!({"name": tool, "arguments": args}), timeout)?;
+        if r["isError"].as_bool() == Some(true) {
+            return Err(texts(&r).join(" ").trim().to_string());
+        }
+        Ok(r)
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The text parts of a tool result.
+pub fn texts(r: &Value) -> Vec<String> {
+    r["content"].as_array().map(|a| a.iter().filter_map(|c| c["text"].as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+/// The JSON a tool returned: `structuredContent.result` when present, else its text parts.
+pub fn payload(r: &Value) -> Vec<Value> {
+    if let Some(a) = r["structuredContent"]["result"].as_array() {
+        return a.clone();
+    }
+    let mut out = Vec::new();
+    for t in texts(r) {
+        match serde_json::from_str::<Value>(&t) {
+            Ok(Value::Array(a)) => out.extend(a),
+            Ok(v) => out.push(v),
+            Err(_) => out.push(Value::String(t)),
+        }
+    }
+    out
+}
