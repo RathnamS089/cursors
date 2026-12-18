@@ -21,6 +21,8 @@ char *fx_watch_send(const char *request_json);
 void fx_watch_dismiss(unsigned int id);
 char *fx_converse_start(const char *request_json);
 void fx_converse_stop(unsigned int id);
+void fx_auto_set(_Bool on);
+char *fx_converse_run(unsigned int id);
 void fx_converse_close(unsigned int id);
 char *fx_cursors(int fixture);
 void fx_free(char *s);

@@ -974,6 +974,8 @@ pub fn snapshot(repo: Option<&str>, now: u128) -> Value {
     }
     let mut v = build(&sessions, &current_goals(), now);
     add_gate(&mut v, &on, &h);
+    crate::auto::consider(&sessions, &v, now);
+    crate::auto::add(&mut v, now);
     crate::help::consider(&v);
     add_help(&mut v, note);
     v
@@ -1238,7 +1240,30 @@ pub fn fixture(now: u128) -> Value {
     let on = vec!["codex".to_string(), "claude".to_string()];
     let hosts: HashSet<String> = ["codex", "claude", "gemini"].iter().map(|s| s.to_string()).collect();
     add_gate(&mut v, &on, &hosts);
+    v["auto"] = json!({ "on": true, "enabled": true, "paused": false, "this_hour": 2, "cap": 10, "note": null });
+    if let Some(agents) = v["agents"].as_array_mut() {
+        for a in agents {
+            a["talks"] = json!(if a["agent"] == "gemini" { 0 } else { 2 });
+        }
+    }
+    let lanes: Vec<(String, u64)> = v["trace"]["spans"].as_array().map(|s| s.iter().filter(|x| x["kind"] == "agent").filter_map(|x| Some((x["id"].as_str()?.to_string(), x["start_ms"].as_u64()?))).collect()).unwrap_or_default();
+    if let (Some(c), Some(l)) = (lanes.iter().find(|x| x.0 == "codex-lane"), lanes.iter().find(|x| x.0 == "claude-lane")) {
+        let at = c.1.max(l.1) + 60_000;
+        if let Some(spans) = v["trace"]["spans"].as_array_mut() {
+            spans.push(json!({ "id": "talk-0-a", "parent_id": "codex-lane", "label": "→ Claude Code", "kind": "talk", "status": "ok", "start_ms": at, "end_ms": at, "detail": "Halo passed this to Claude Code", "short": "auto-talk", "attempt": 1, "link": "talk-0-b" }));
+            spans.push(json!({ "id": "talk-0-b", "parent_id": "claude-lane", "label": "from Codex", "kind": "talk", "status": "ok", "start_ms": at, "end_ms": at, "detail": "from Codex through Halo", "short": "auto-talk", "attempt": 1, "link": "talk-0-a" }));
+        }
+    }
     v["conversations"] = json!([{
+        "id": 2, "agent": "codex", "goal": "Claude Code reviews Codex's change", "relay_from": "claude", "channel": "auto", "kind": "review",
+        "state": "waiting", "note": null, "max_turns": 6, "replies": 2,
+        "turns": [
+            {"who": "claude", "text": "CHANGES: cart.ts rounds the total before applying the discount, so 3 × $0.10 with 10% off comes out $0.30 instead of $0.27, and the test only checks whole dollars.", "at": now - 80_000},
+            {"who": "halo", "text": "x", "shown": "Passed Claude Code's findings to Codex", "at": now - 75_000},
+            {"who": "codex", "text": "Moved the rounding after the discount and added a cents test. 14/14 pass.", "at": now - 20_000},
+            {"who": "halo", "text": "x", "shown": "Asked Claude Code to review again (round 2)", "at": now - 18_000}
+        ]
+    }, {
         "id": 1, "agent": "codex", "goal": "also add a --json flag to list", "relay_from": null, "channel": "cli",
         "state": "waiting", "note": null, "max_turns": 6, "replies": 1,
         "turns": [

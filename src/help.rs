@@ -469,6 +469,9 @@ pub fn consider(snap: &Value) {
         if h.seen.contains(&t.key) {
             continue;
         }
+        if t.kind == "stuck" && crate::auto::enabled() {
+            continue; // Auto-talk asks another agent instead
+        }
         if h.list.iter().any(|s| s.agent == t.agent && matches!(s.state.as_str(), "thinking" | "ready")) {
             continue; // one at a time per agent; this one comes back if it persists
         }
@@ -486,6 +489,14 @@ pub fn consider(snap: &Value) {
 }
 
 /// Fill suggestion `id` with the judge's answer.
+/// A ready card from elsewhere (Auto-talk's advice for a stuck agent): sent only on a click.
+pub fn add_ready(agent: &str, reason: &str, diagnosis: &str, message: &str) {
+    let mut h = help().lock().unwrap();
+    let id = h.list.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+    h.list.retain(|s| !(s.agent == agent && matches!(s.state.as_str(), "thinking" | "ready")));
+    h.list.push(Suggestion { id, agent: agent.into(), kind: "stuck".into(), reason: reason.into(), diagnosis: diagnosis.into(), message: message.into(), state: "ready".into(), created: now_ms(), ..Default::default() });
+}
+
 pub fn finish(id: u32, r: Result<(String, String), String>) {
     let mut h = help().lock().unwrap();
     if let Some(s) = h.list.iter_mut().find(|s| s.id == id) {

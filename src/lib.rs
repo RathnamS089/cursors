@@ -3,6 +3,7 @@
 //! Strings returned to C must be freed with `fx_free`.
 
 pub mod agents;
+pub mod auto;
 pub mod converse;
 pub mod cursors;
 pub mod engine;
@@ -147,6 +148,18 @@ pub extern "C" fn fx_converse_start(request: *const c_char) -> *mut c_char {
     let v: Value = serde_json::from_str(&arg(request)).unwrap_or(Value::Null);
     let repo = v["repo"].as_str().filter(|r| !r.is_empty());
     ret(converse::start(v["text"].as_str().unwrap_or(""), repo))
+}
+
+/// Auto-talk on or off.
+#[no_mangle]
+pub extern "C" fn fx_auto_set(on: bool) {
+    auto::set(on);
+}
+
+/// Start an automatic exchange that waited for a click.
+#[no_mangle]
+pub extern "C" fn fx_converse_run(id: u32) -> *mut c_char {
+    ret(auto::start_ready(id))
 }
 
 #[no_mangle]

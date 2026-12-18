@@ -264,6 +264,7 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
                   : [kind isEqual:@"model"] ? @"cpu"
                   : [kind isEqual:@"tool"] ? @"wrench.and.screwdriver"
                   : [kind isEqual:@"io"]   ? @"doc.text"
+                  : [kind isEqual:@"talk"] ? @"arrow.left.arrow.right"
                   : [label hasPrefix:@"review"] ? @"person.2" : @"person.crop.circle";
     NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:kind];
     NSImageSymbolConfiguration *cfg = [[NSImageSymbolConfiguration configurationWithPointSize:10 weight:NSFontWeightMedium]
@@ -330,6 +331,34 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
     NSString *detail = [r[@"short"] isKindOfClass:NSString.class] ? r[@"short"] : [r[@"detail"] isKindOfClass:NSString.class] ? r[@"detail"] : @"";
     DrawText(detail, NSMakeRect(x1 + 8, y + 5, rightW - dw - 4, 14), small,
              err ? [base colorWithAlphaComponent:0.9] : [NSColor colorWithWhite:1 alpha:0.6 * alpha], NSTextAlignmentRight);
+  }
+
+  // Auto-talk: a dashed line from each hand-off to its pair on the other lane.
+  NSMutableDictionary *rowOf = [NSMutableDictionary dictionary];
+  for (NSUInteger i = 0; i < self.rows.count; i++) rowOf[self.rows[i][@"id"]] = @(i);
+  for (NSUInteger i = 0; i < self.rows.count; i++) {
+    NSDictionary *r = self.rows[i];
+    NSString *to = [r[@"link"] isKindOfClass:NSString.class] ? r[@"link"] : nil;
+    if (!to || ![r[@"label"] hasPrefix:@"→"] || !rowOf[to]) continue;
+    NSUInteger j = [rowOf[to] unsignedIntegerValue];
+    CGFloat x = X([r[@"start_ms"] doubleValue]);
+    CGFloat y1 = rowsTop + i * kTRow + kTRow / 2, y2 = rowsTop + j * kTRow + kTRow / 2;
+    NSBezierPath *l = [NSBezierPath bezierPath];
+    [l moveToPoint:NSMakePoint(x, y1)];
+    [l curveToPoint:NSMakePoint(x, y2) controlPoint1:NSMakePoint(x + 14, y1) controlPoint2:NSMakePoint(x + 14, y2)];
+    CGFloat dash[] = {3, 3};
+    [l setLineDash:dash count:2 phase:0];
+    l.lineWidth = 1.2;
+    [[NSColor colorWithWhite:1 alpha:0.55] setStroke];
+    [l stroke];
+    CGFloat dir = y2 > y1 ? -1 : 1;
+    NSBezierPath *head = [NSBezierPath bezierPath];
+    [head moveToPoint:NSMakePoint(x, y2)];
+    [head lineToPoint:NSMakePoint(x + 4, y2 + 5 * dir)];
+    [head lineToPoint:NSMakePoint(x - 3, y2 + 4 * dir)];
+    [head closePath];
+    [[NSColor colorWithWhite:1 alpha:0.7] setFill];
+    [head fill];
   }
 
   // Playhead at "now".
@@ -1910,6 +1939,8 @@ static NSString *Names(NSArray *paths) {
     if ([a[@"cost_usd"] isKindOfClass:NSNumber.class]) [tok appendFormat:@" · $%.2f", [a[@"cost_usd"] doubleValue]];
     [tok appendString:tp + tf ? [NSString stringWithFormat:@" · tests %ld/%ld", tp, tp + tf] : @" · no tests"];
     [tok appendFormat:@" · %@ %@ · %@", a[@"errors"], [a[@"errors"] longValue] == 1 ? @"error" : @"errors", Ago(a[@"last_event_ago_s"])];
+    long talks = [a[@"talks"] longValue];
+    if (talks) [tok appendFormat:@" · %ld auto-talk%@", talks, talks == 1 ? @"" : @"s"];
     NSString *work = [NSString stringWithFormat:@"%@ in, %@ out, %@ cached tokens · %@ commands", a[@"tokens_in"], a[@"tokens_out"], a[@"tokens_cached"], a[@"commands"]];
     NSArray *shared = a[@"files_shared"], *only = a[@"files_only"];
     NSString *files = @"No files edited";
@@ -1944,6 +1975,7 @@ static NSString *Names(NSArray *paths) {
       ? [NSString stringWithFormat:@"● Watching %@ · stops when the task is done or quiet for %@ min", [who componentsJoinedByString:@", "], gate[@"idle_mins"] ?: @3]
       : @"Paused · no agent task running. Watch starts again with the next task.";
   [sig addObject:gateText];
+  [sig addObject:w[@"auto"] ?: @""];
   [self renderSuggestions:w[@"suggestions"] ?: @[]];
   [self renderConversations:w[@"conversations"] ?: @[]];
   NSString *signature = [sig description];
@@ -2024,6 +2056,16 @@ static NSString *Names(NSArray *paths) {
   NSTextField *gl = Line(gateText, 11, NSFontWeightSemibold, 1);
   gl.textColor = watching ? Hex(0x69F0AE, 1) : [NSColor colorWithWhite:1 alpha:0.6];
   [av addObject:gl];
+  NSDictionary *auto_ = [w[@"auto"] isKindOfClass:NSDictionary.class] ? w[@"auto"] : @{};
+  BOOL autoOn = [auto_[@"on"] boolValue];
+  NSString *autoText = autoOn ? [NSString stringWithFormat:@"Auto-talk on · agents review and help each other · %@ of %@ this hour", auto_[@"this_hour"] ?: @0, auto_[@"cap"] ?: @10]
+                              : ([auto_[@"paused"] boolValue] && [auto_[@"enabled"] boolValue] ? @"Auto-talk paused" : @"Auto-talk off");
+  NSTextField *al = Line(autoText, 11, NSFontWeightMedium, autoOn ? 0.85 : 0.6);
+  PillButton *ab = SmallPill(autoOn ? @"Pause" : @"Turn on", autoOn ? @"pause.fill" : @"arrow.left.arrow.right", self, @selector(toggleAutoTalk:));
+  ab.tag = autoOn ? 0 : 1;
+  ab.toolTip = autoOn ? @"Stop the agents talking to each other on their own" : @"Let the agents review and help each other on their own";
+  [av addObject:Row(@[ al, FlexSpace(), ab ])];
+  if ([auto_[@"note"] isKindOfClass:NSString.class]) [av addObject:Label(auto_[@"note"], 11, NSFontWeightRegular, 0.6)];
   if (screenNote && watching) {
     NSTextField *sn = Line(screenNote, 11, NSFontWeightRegular, 0.6);
     [av addObject:sn];
@@ -2224,12 +2266,21 @@ static NSString *Names(NSArray *paths) {
 
 static NSString *ConvState(NSDictionary *c) {
   NSString *st = c[@"state"], *who = AgentLabel(c[@"agent"]);
+  NSString *kind = c[@"kind"] ?: @"chat", *other = [c[@"relay_from"] isKindOfClass:NSString.class] ? c[@"relay_from"] : nil;
+  if (![kind isEqual:@"chat"] && other) {
+    // Automatic exchanges alternate: the next reply comes from whoever didn't answer last.
+    NSString *last = nil;
+    for (NSDictionary *t in c[@"turns"]) if (![t[@"who"] isEqual:@"halo"] && ![t[@"who"] isEqual:@"you"]) last = t[@"who"];
+    NSString *next = last ? ([last isEqual:other] ? c[@"agent"] : other) : ([kind isEqual:@"reconcile"] ? c[@"agent"] : other);
+    who = AgentLabel(next);
+  }
   long n = [c[@"replies"] longValue], max = [c[@"max_turns"] longValue];
   NSString *turn = [NSString stringWithFormat:@"%ld of %ld replies", n, max];
   if ([st isEqual:@"sending"] || [st isEqual:@"waiting"]) return [NSString stringWithFormat:@"Waiting for %@ · %@", who, turn];
   if ([st isEqual:@"thinking"]) return [NSString stringWithFormat:@"Writing the next message · %@", turn];
   if ([st isEqual:@"done"]) return [NSString stringWithFormat:@"Done · %@", turn];
   if ([st isEqual:@"needs_you"]) return @"Needs you";
+  if ([st isEqual:@"ready"]) return @"Waiting for you to start it";
   if ([st isEqual:@"stopped"]) return @"Stopped";
   return @"Couldn't continue";
 }
@@ -2263,7 +2314,9 @@ static NSString *ConvState(NSDictionary *c) {
     NSString *agent = c[@"agent"], *st = c[@"state"];
     BOOL running = [@[ @"sending", @"waiting", @"thinking" ] containsObject:st];
     NSMutableArray *v = [NSMutableArray array];
-    NSString *head = [c[@"relay_from"] isKindOfClass:NSString.class]
+    BOOL autoKind = ![c[@"kind"] ?: @"chat" isEqual:@"chat"];
+    NSString *head = autoKind ? [@"Auto-talk · " stringByAppendingString:c[@"goal"]]
+                   : [c[@"relay_from"] isKindOfClass:NSString.class]
                          ? [NSString stringWithFormat:@"%@, about %@'s work", AgentLabel(agent), AgentLabel(c[@"relay_from"])]
                          : [NSString stringWithFormat:@"Talking with %@", AgentLabel(agent)];
     NSTextField *title = Line(head, 13, NSFontWeightSemibold, 1);
@@ -2272,7 +2325,17 @@ static NSString *ConvState(NSDictionary *c) {
                               : SmallPill(@"Close", @"xmark", self, @selector(closeConversation:));
     btn.tag = [c[@"id"] integerValue];
     btn.toolTip = running ? @"Stop after the agent's current turn" : @"Remove this conversation from the panel";
-    [v addObject:Row(@[ title, FlexSpace(), btn ])];
+    if ([st isEqual:@"ready"]) {
+      PillButton *go = SmallPill(@"Start", @"play.fill", self, @selector(runConversation:));
+      go.fill = NSColor.controlAccentColor;
+      go.stroke = nil;
+      go.contentTintColor = NSColor.whiteColor;
+      go.tag = btn.tag;
+      go.toolTip = @"Run this exchange in the background";
+      [v addObject:Row(@[ title, FlexSpace(), go, btn ])];
+    } else {
+      [v addObject:Row(@[ title, FlexSpace(), btn ])];
+    }
     NSTextField *state = Line(ConvState(c), 11, NSFontWeightMedium, 0.65);
     if (running) state.textColor = Hex(0x69F0AE, 1);
     if ([st isEqual:@"needs_you"] || [st isEqual:@"failed"]) state.textColor = Hex(0xFFD180, 1);
@@ -2286,7 +2349,7 @@ static NSString *ConvState(NSDictionary *c) {
     for (NSDictionary *t in turns) {
       NSString *who = t[@"who"];
       BOOL you = [who isEqual:@"you"], halo = [who isEqual:@"halo"];
-      NSTextField *w = Line(you ? @"YOU" : halo ? @"HALO, FOR YOU" : AgentLabel(who).uppercaseString, 10, NSFontWeightSemibold, 0.55);
+      NSTextField *w = Line(you ? @"YOU" : halo ? (autoKind ? @"HALO" : @"HALO, FOR YOU") : AgentLabel(who).uppercaseString, 10, NSFontWeightSemibold, 0.55);
       if (!you && !halo) w.textColor = AgentColor(who);
       NSString *text = [t[@"shown"] isKindOfClass:NSString.class] ? t[@"shown"] : t[@"text"];
       if (text.length > 700) text = [[text substringToIndex:699] stringByAppendingString:@"…"];
@@ -2309,6 +2372,20 @@ static NSString *ConvState(NSDictionary *c) {
     [self.convBox addArrangedSubview:card];
     [card.widthAnchor constraintEqualToAnchor:self.convBox.widthAnchor].active = YES;
   }
+}
+
+- (void)runConversation:(NSButton *)b {
+  NSDictionary *r = Core(fx_converse_run((unsigned int)b.tag));
+  if (![r[@"ok"] boolValue]) [self setStatusText:r[@"error"]];
+  self.convSig = nil;
+  [self pollWatch];
+}
+
+- (void)toggleAutoTalk:(NSButton *)b {
+  fx_auto_set(b.tag == 1);
+  [self setStatusText:b.tag == 1 ? @"Auto-talk is on. Agents review and help each other when a task ends or one gets stuck." : @"Auto-talk paused."];
+  self.watchSig = nil;
+  [self pollWatch];
 }
 
 - (void)stopConversation:(NSButton *)b {

@@ -30,6 +30,20 @@ pub struct Config {
     /// Watch pauses when an agent's log has not moved for this many minutes.
     #[serde(default = "default_idle_mins")]
     pub watch_idle_mins: u64,
+    /// Agents talk to each other on their own (reviews, help, reconciling).
+    #[serde(default = "default_true")]
+    pub auto_talk: bool,
+    /// At most this many automatic exchanges an hour.
+    #[serde(default = "default_per_hour")]
+    pub auto_per_hour: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_per_hour() -> u32 {
+    10
 }
 
 fn default_idle_mins() -> u64 {
@@ -161,7 +175,7 @@ fn load_config() -> Config {
     let mut c: Config = std::fs::read_to_string(config_file())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| Config { watch_screen_secs: default_screen_secs(), watch_idle_mins: default_idle_mins(), ..Default::default() });
+        .unwrap_or_else(|| Config { watch_screen_secs: default_screen_secs(), watch_idle_mins: default_idle_mins(), auto_talk: true, auto_per_hour: default_per_hour(), ..Default::default() });
     if c.gemini_models.is_empty() {
         c.gemini_models = agents::DEFAULT_GEMINI_MODELS.iter().map(|s| s.to_string()).collect();
     }
@@ -596,6 +610,17 @@ pub fn snapshot() -> Value {
         "freefall": freefall::freefall_bin().is_some(),
         "jobs": e.jobs,
     })
+}
+
+pub fn auto_talk() -> (bool, u32) {
+    let e = engine().lock().unwrap();
+    (e.config.auto_talk, e.config.auto_per_hour.max(1))
+}
+
+pub fn set_auto_talk(on: bool) {
+    let mut e = engine().lock().unwrap();
+    e.config.auto_talk = on;
+    save_config(&e.config);
 }
 
 pub fn watch_idle_mins() -> u64 {

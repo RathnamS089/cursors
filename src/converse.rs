@@ -50,6 +50,8 @@ pub struct Conv {
     pub state: String,
     pub note: Option<String>,
     pub stop: Arc<AtomicBool>,
+    /// chat (you started it), or an automatic exchange: review, help, reconcile
+    pub kind: String,
 }
 
 fn convs() -> &'static Mutex<Vec<Conv>> {
@@ -75,7 +77,7 @@ fn load() -> Vec<Conv> {
         .map(|c| {
             let mut state = s(c, "state").unwrap_or_default();
             let mut note = s(c, "note");
-            if matches!(state.as_str(), "sending" | "waiting" | "thinking") {
+            if matches!(state.as_str(), "sending" | "waiting" | "thinking" | "ready") {
                 state = "stopped".into();
                 note = Some("Halo quit during this conversation.".into());
             }
@@ -91,6 +93,7 @@ fn load() -> Vec<Conv> {
                 state,
                 note,
                 stop: Arc::new(AtomicBool::new(false)),
+                kind: s(c, "kind").unwrap_or_else(|| "chat".into()),
             }
         })
         .collect()
@@ -104,13 +107,13 @@ fn save(cs: &[Conv]) {
     let v: Vec<Value> = cs[keep..]
         .iter()
         .map(|c| json!({ "id": c.id, "agent": c.agent, "goal": c.goal, "relay_from": c.relay_from, "channel": c.channel, "cwd": c.cwd,
-            "session": c.session, "state": c.state, "note": c.note,
+            "session": c.session, "state": c.state, "note": c.note, "kind": c.kind,
             "turns": c.turns.iter().map(|t| json!({ "who": t.who, "text": t.text, "at": t.at as u64, "shown": t.shown })).collect::<Vec<_>>() }))
         .collect();
     let _ = fs::write(store(), serde_json::to_string_pretty(&v).unwrap_or_default());
 }
 
-fn update(id: u32, f: impl FnOnce(&mut Conv)) {
+pub(crate) fn update(id: u32, f: impl FnOnce(&mut Conv)) {
     let mut cs = convs().lock().unwrap();
     if let Some(c) = cs.iter_mut().find(|c| c.id == id) {
         f(c);
@@ -589,15 +592,41 @@ pub fn begin(agent: &str, goal: &str, from: Option<String>, channel: &str, cwd: 
         state: "sending".into(),
         note: None,
         stop: Arc::new(AtomicBool::new(false)),
+        kind: "chat".into(),
     });
     id
 }
 
+/// Add a turn (`shown`: shorter text for the panel).
+pub(crate) fn push_turn(id: u32, who: &str, text: &str, shown: Option<String>) {
+    update(id, |c| c.turns.push(Turn { who: who.into(), text: text.into(), at: now_ms(), shown }));
+}
+
+pub(crate) fn set_state(id: u32, state: &str, note: Option<String>) {
+    update(id, |c| {
+        c.state = state.into();
+        if note.is_some() {
+            c.note = note;
+        }
+    });
+}
+
+pub(crate) fn stopped(id: u32) -> bool {
+    convs().lock().unwrap().iter().find(|c| c.id == id).map(|c| c.stop.load(Ordering::SeqCst)).unwrap_or(true)
+}
+
+
+
 pub fn stop(id: u32) {
+    if get(id).map(|c| c.kind != "chat").unwrap_or(false) {
+        crate::auto::pause(); // Stop on an automatic exchange pauses Auto-talk
+    }
     update(id, |c| {
         c.stop.store(true, Ordering::SeqCst);
         if matches!(c.state.as_str(), "waiting" | "thinking" | "sending") {
             c.note = Some("Stopping after this turn…".into());
+        } else if c.state == "ready" {
+            c.state = "stopped".into();
         }
     });
 }
@@ -623,7 +652,7 @@ pub fn list_json() -> Value {
             .rev()
             .map(|c| {
                 json!({
-                    "id": c.id, "agent": c.agent, "goal": c.goal, "relay_from": c.relay_from, "channel": c.channel,
+                    "id": c.id, "agent": c.agent, "goal": c.goal, "relay_from": c.relay_from, "channel": c.channel, "kind": c.kind,
                     "state": c.state, "note": c.note, "max_turns": MAX_TURNS,
                     "replies": c.turns.iter().filter(|t| t.who != "you" && t.who != "halo").count(),
                     "turns": c.turns.iter().map(|t| json!({ "who": t.who, "text": t.text, "at": t.at, "shown": t.shown.clone().unwrap_or_else(|| plain(&t.text)) })).collect::<Vec<_>>(),
