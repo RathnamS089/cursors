@@ -28,13 +28,14 @@ pub fn colors(agent: &str) -> Vec<&'static str> {
     }
 }
 
-/// The color of the model family an agent runs: OpenAI green for GPT/o-series/Codex models,
-/// Claude orange, Google's four for Gemini, purple for open-weight models. None when unknown.
+/// The color of the model family an agent runs, mixed into Codex's white: Claude orange,
+/// Google's four for Gemini, purple for open-weight models. None for GPT models (Codex's own,
+/// so plain white) and when unknown.
 pub fn model_colors(model: &str) -> Vec<&'static str> {
     let m = model.to_lowercase();
     let starts = |p: &[&str]| p.iter().any(|x| m.starts_with(x));
     if starts(&["gpt", "o1", "o3", "o4", "o5", "codex", "chatgpt"]) {
-        vec!["#10A37F"]
+        vec![]
     } else if m.contains("claude") || starts(&["opus", "sonnet", "haiku", "fable"]) {
         colors("claude")
     } else if m.contains("gemini") || m.contains("gemma") {
@@ -201,7 +202,7 @@ mod tests {
 
     #[test]
     fn codex_mixes_white_with_its_model() {
-        assert_eq!(agent_colors("codex", Some("gpt-6.2-astra")), vec!["#FFFFFF", "#10A37F"]);
+        assert_eq!(agent_colors("codex", Some("gpt-6.2-astra")), vec!["#FFFFFF"], "GPT stays plain white");
         assert_eq!(agent_colors("codex", Some("qwen3-coder")), vec!["#FFFFFF", "#8E6CEF"]);
         assert_eq!(agent_colors("codex", Some("gemini-4-neon")).len(), 5);
         assert_eq!(agent_colors("codex", None), vec!["#FFFFFF"]);
