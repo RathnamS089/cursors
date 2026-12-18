@@ -1202,7 +1202,11 @@ static NSView *FlexSpace(void) {
                                action:@selector(toggleSpeak)];
   [self.composer setLeading:@[ self.repoPill, self.agentsPill ]
                    trailing:@[ modeSeg, self.screenToggle, self.speakToggle ]];
-  [self switchMode:@"fix"];
+  // Start in the mode you used last (or `--watch` / `--talk` / `--fix` at launch).
+  NSString *start = self.snapshotting ? @"fix" : ([NSUserDefaults.standardUserDefaults stringForKey:@"mode"] ?: @"fix");
+  for (NSString *arg in NSProcessInfo.processInfo.arguments)
+    if ([@[ @"--fix", @"--talk", @"--watch" ] containsObject:arg]) start = [arg substringFromIndex:2];
+  [self switchMode:start];
 
   self.status = Label(@"", 11, NSFontWeightRegular, 0.8);
   self.status.hidden = YES;
@@ -1493,6 +1497,7 @@ static NSView *FlexSpace(void) {
   if (![@[ @"fix", @"talk", @"watch" ] containsObject:mode]) mode = @"fix";
   BOOL was = [self.mode isEqual:@"watch"], watch = [mode isEqual:@"watch"];
   self.mode = mode;
+  if (!self.snapshotting) [NSUserDefaults.standardUserDefaults setObject:mode forKey:@"mode"];
   self.fixPill.on = [mode isEqual:@"fix"];
   self.talkPill.on = [mode isEqual:@"talk"];
   self.watchPill.on = watch;
@@ -1807,7 +1812,7 @@ static NSString *Names(NSArray *paths) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     // The core checks the screen only every few seconds, and only for an agent's window.
     if (front) fx_free(fx_watch_screen(front.UTF8String));
-    NSDictionary *w = Core(fx_watch(repo.fileSystemRepresentation));
+    NSDictionary *w = Core(fx_watch(repo.length ? repo.fileSystemRepresentation : ""));
     dispatch_async(dispatch_get_main_queue(), ^{
       self.watchBusy = NO;
       if ([self.mode isEqual:@"watch"]) [self applyWatch:w];
