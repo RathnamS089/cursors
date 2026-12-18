@@ -12,6 +12,7 @@
 #pragma once
 #import <ApplicationServices/ApplicationServices.h>
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
 
 static NSColor *ACColor(NSString *hex) {
   unsigned v = 0;
@@ -214,6 +215,10 @@ static BOOL ACIsEditor(NSString *bundle, NSString *name) {
 @property(strong) NSDate *lastJump;
 @property(copy) NSString *caretAgent;         // whose pointer rides the editor's caret
 @property pid_t caretPid;
+@property(strong) NSMutableDictionary *tour;  // agent -> { tip, until, idx }: what it's touching
+@property(strong) NSArray *axCache;           // the editor's touchable elements
+@property pid_t axPid;
+@property(strong) NSDate *axAt;
 - (void)apply:(NSArray *)cursors;
 - (void)hideAll;
 @end
@@ -344,6 +349,139 @@ static double ACIdle(void) {
   return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
 }
 
+
+// ---------------------------------------------------------------- Touching the editor
+// The editor's own controls, read with Accessibility the way Freefall's AX.swift does: buttons,
+// tabs, file rows, text. Each agent's pointer moves from one to the next while it works and taps
+// each one, so the three of them visibly move round the IDE instead of sitting in a slot.
+
+static NSString *ACAXString(AXUIElementRef e, CFStringRef attr) {
+  CFTypeRef v = NULL;
+  NSString *s = nil;
+  if (AXUIElementCopyAttributeValue(e, attr, &v) == kAXErrorSuccess && v && CFGetTypeID(v) == CFStringGetTypeID())
+    s = [(__bridge NSString *)v copy];
+  if (v) CFRelease(v);
+  return s;
+}
+
+static BOOL ACAXFrame(AXUIElementRef e, NSRect *out) {
+  CFTypeRef pos = NULL, size = NULL;
+  BOOL ok = NO;
+  if (AXUIElementCopyAttributeValue(e, kAXPositionAttribute, &pos) == kAXErrorSuccess && pos &&
+      AXUIElementCopyAttributeValue(e, kAXSizeAttribute, &size) == kAXErrorSuccess && size) {
+    CGPoint p; CGSize z;
+    if (AXValueGetValue(pos, kAXValueTypeCGPoint, &p) && AXValueGetValue(size, kAXValueTypeCGSize, &z)) {
+      *out = NSMakeRect(p.x, p.y, z.width, z.height);
+      ok = YES;
+    }
+  }
+  if (pos) CFRelease(pos);
+  if (size) CFRelease(size);
+  return ok;
+}
+
+static void ACAXWalk(AXUIElementRef e, NSRect win, int depth, NSMutableArray *out) {
+  if (depth > 40 || out.count > 600) return;
+  NSString *role = ACAXString(e, kAXRoleAttribute) ?: @"";
+  static NSSet *touchable;
+  if (!touchable) touchable = [NSSet setWithArray:@[ @"AXButton", @"AXRadioButton", @"AXTab", @"AXRow", @"AXStaticText", @"AXCheckBox",
+                                                    @"AXPopUpButton", @"AXMenuButton", @"AXLink", @"AXTextArea", @"AXTextField", @"AXCell" ]];
+  if ([touchable containsObject:role]) {
+    NSRect f;
+    if (ACAXFrame(e, &f) && f.size.width >= 8 && f.size.height >= 8 && f.size.height < 400 && NSContainsRect(win, f)) {
+      NSString *t = ACAXString(e, kAXTitleAttribute);
+      if (!t.length) t = ACAXString(e, kAXDescriptionAttribute);
+      if (!t.length && ![role isEqual:@"AXTextArea"]) t = ACAXString(e, kAXValueAttribute);
+      [out addObject:@{@"f" : [NSValue valueWithRect:f], @"role" : role, @"t" : t ?: @""}];
+    }
+  }
+  CFTypeRef kids = NULL;
+  if (AXUIElementCopyAttributeValue(e, kAXChildrenAttribute, &kids) == kAXErrorSuccess && kids && CFGetTypeID(kids) == CFArrayGetTypeID()) {
+    CFArrayRef a = kids;
+    for (CFIndex i = 0; i < CFArrayGetCount(a) && i < 200; i++) ACAXWalk((AXUIElementRef)CFArrayGetValueAtIndex(a, i), win, depth + 1, out);
+  }
+  if (kids) CFRelease(kids);
+}
+
+static NSArray *ACAXElements(pid_t pid, NSRect win) {
+  if (!AXIsProcessTrusted()) return @[];
+  AXUIElementRef app = AXUIElementCreateApplication(pid);
+  // Electron editors (VS Code, Cursor, Antigravity) only build their tree when asked.
+  AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+  AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+  NSMutableArray *out = [NSMutableArray array];
+  CFTypeRef wins = NULL;
+  if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &wins) == kAXErrorSuccess && wins && CFGetTypeID(wins) == CFArrayGetTypeID()) {
+    CFArrayRef a = wins;
+    for (CFIndex i = 0; i < CFArrayGetCount(a); i++) {
+      NSRect f;
+      AXUIElementRef w = (AXUIElementRef)CFArrayGetValueAtIndex(a, i);
+      if (ACAXFrame(w, &f) && NSEqualRects(NSIntegralRect(f), NSIntegralRect(win))) { ACAXWalk(w, NSInsetRect(win, -1, -1), 0, out); break; }
+    }
+  }
+  if (wins) CFRelease(wins);
+  CFRelease(app);
+  return out;
+}
+
+// A tap: a ring that grows and fades at the pointer's tip.
+static void ACTap(NSPanel *p) {
+  NSView *v = p.contentView;
+  v.wantsLayer = YES;
+  CAShapeLayer *ring = [CAShapeLayer layer];
+  CGFloat r = 9;
+  // The view is flipped for drawing, the layer is not: tip at (kACTipX, height - kACTipY).
+  CGPoint c = CGPointMake(kACTipX, v.bounds.size.height - kACTipY);
+  ring.frame = CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r);
+  ring.path = CGPathCreateWithEllipseInRect(CGRectMake(0, 0, 2 * r, 2 * r), NULL);
+  ring.fillColor = NSColor.clearColor.CGColor;
+  NSArray *cols = ACColors(((ACCursorView *)v).info[@"colors"]);
+  NSColor *rc = cols.firstObject ?: NSColor.whiteColor;
+  ring.strokeColor = rc.CGColor;
+  ring.lineWidth = 2.5;
+  [v.layer addSublayer:ring];
+  CABasicAnimation *g = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+  g.fromValue = @0.3; g.toValue = @1.1;
+  CABasicAnimation *f = [CABasicAnimation animationWithKeyPath:@"opacity"];
+  f.fromValue = @1; f.toValue = @0;
+  CAAnimationGroup *grp = [CAAnimationGroup animation];
+  grp.animations = @[ g, f ];
+  grp.duration = 0.5;
+  ring.opacity = 0;
+  [ring addAnimation:grp forKey:@"tap"];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [ring removeFromSuperlayer]; });
+}
+
+// Where an agent's pointer goes next in window `b`: something named after its file first
+// (its row in the file tree, its tab), otherwise the next control on its own walk round the IDE.
+- (NSValue *)touchFor:(NSDictionary *)c agent:(NSString *)agent window:(NSDictionary *)win order:(int)order {
+  pid_t pid = [win[@"pid"] intValue];
+  if (pid != self.axPid || !self.axAt || -self.axAt.timeIntervalSinceNow > 3) {
+    self.axCache = ACAXElements(pid, [win[@"b"] rectValue]);
+    self.axPid = pid;
+    self.axAt = [NSDate date];
+  }
+  if (!self.tour) self.tour = [NSMutableDictionary dictionary];
+  NSDictionary *t = self.tour[agent];
+  if (t && [t[@"until"] timeIntervalSinceNow] > 0) return t[@"tip"];
+  NSArray *els = self.axCache;
+  if (!els.count) return nil;
+  NSString *file = [c[@"file"] isKindOfClass:NSString.class] ? c[@"file"] : @"";
+  NSMutableArray *mine = [NSMutableArray array];
+  if (file.length)
+    for (NSDictionary *e in els) if ([e[@"t"] rangeOfString:file options:NSCaseInsensitiveSearch].location != NSNotFound) [mine addObject:e];
+  long idx = [t[@"idx"] longValue] + 1;
+  NSDictionary *pick;
+  if (mine.count && idx % 3 != 2) pick = mine[(idx + order) % mine.count];
+  else pick = els[(NSUInteger)((idx * 7919 + order * 104729 + agent.hash) % els.count)];
+  NSRect f = [pick[@"f"] rectValue];
+  CGFloat x = [pick[@"role"] isEqual:@"AXTextArea"] ? f.origin.x + MIN(f.size.width * 0.3, 160) + order * 30 : NSMidX(f);
+  NSValue *tip = [NSValue valueWithPoint:NSMakePoint(x, MIN(NSMidY(f), f.origin.y + 40))];
+  double stay = 1.1 + 0.35 * order;
+  self.tour[agent] = @{@"tip" : tip, @"until" : [NSDate dateWithTimeIntervalSinceNow:stay], @"idx" : @(idx), @"tap" : @YES};
+  return tip;
+}
+
 // Agents drive the editor: the freshest new edit whose editor is in front, at most every 2 s,
 // and only after you've been hands-off for 3 s.
 - (void)maybeJump:(NSDictionary *)c window:(NSDictionary *)win {
@@ -351,7 +489,8 @@ static double ACIdle(void) {
   NSString *key = [NSString stringWithFormat:@"%@|%@|%@", c[@"agent"], c[@"path"], c[@"changed_at"]];
   if ([self.jumped containsObject:key]) return;
   if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != [win[@"pid"] intValue]) return;
-  if (ACIdle() < 3 || (self.lastJump && -self.lastJump.timeIntervalSinceNow < 2)) return;
+  BOOL writing = [c[@"verb"] isEqual:@"writing"];
+  if (ACIdle() < (writing ? 1 : 3) || (self.lastJump && -self.lastJump.timeIntervalSinceNow < (writing ? 0.7 : 2))) return;
   [self.jumped addObject:key];
   if (self.jumped.count > 500) [self.jumped removeAllObjects];
   if (ACReveal(win[@"bundle"], c[@"path"], [c[@"line"] longValue])) {
@@ -386,6 +525,16 @@ static double ACIdle(void) {
     int slot = [slots[win[@"b"]] intValue];
     slots[win[@"b"]] = @(slot + 1);
     NSPoint tipCG = NSMakePoint(b.origin.x + b.size.width * 0.42, b.origin.y + MIN(120, b.size.height * 0.25) + slot * 52);
+    BOOL tapped = NO;
+    // Working agents walk round the editor touching its controls; writers go to their line.
+    if (![c[@"verb"] isEqual:@"writing"] && ![c[@"verb"] isEqual:@"agree on"]) {
+      NSDictionary *before = self.tour[agent];
+      NSValue *t = [self touchFor:c agent:agent window:win order:slot];
+      if (t) {
+        tipCG = t.pointValue;
+        tapped = before != self.tour[agent];
+      }
+    }
     [self maybeJump:c window:win];
     // After a jump the agent's pointer rides the caret on its line, until you touch anything.
     if ([agent isEqual:self.caretAgent] && self.lastJump && ACIdle() >= -self.lastJump.timeIntervalSinceNow - 0.5) {
@@ -412,10 +561,15 @@ static double ACIdle(void) {
       v.needsDisplay = YES;
     }
     if (p.isVisible && !NSEqualRects(p.frame, f)) {
-      [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = 0.35;
-        [p.animator setFrame:f display:YES];
-      }];
+      [NSAnimationContext
+          runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.45;
+            ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+            [p.animator setFrame:f display:YES];
+          }
+          completionHandler:^{
+            if (tapped) ACTap(p);
+          }];
     } else if (!p.isVisible) {
       [p setFrame:f display:YES];
       [p orderFrontRegardless];

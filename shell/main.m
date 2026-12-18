@@ -950,6 +950,7 @@ static NSInteger ScopeIndex(NSString *s) {
 @property(strong) NSTextField *briefField;
 @property(strong) NSTextField *briefStatus;
 @property(copy) NSString *briefJob;
+@property(strong) NSRunningApplication *lastEditorApp;  // the app in front before Halo's box opened
 @property BOOL cursorsBusy;
 @property BOOL snapshotting;  // `--snapshot`: building views for the layout check only
 @property NSStackView *results;
@@ -1350,6 +1351,8 @@ static NSView *FlexSpace(void) {
   NSEvent *e = NSApp.currentEvent;
   if (e.type == NSEventTypeRightMouseUp || (e.modifierFlags & NSEventModifierFlagOption)) {
     NSMenu *m = [[NSMenu alloc] initWithTitle:@"Halo"];
+    NSMenuItem *run = [m addItemWithTitle:@"Run the rules on the open file" action:@selector(sendBrief) keyEquivalent:@""];
+    run.target = self;
     NSMenuItem *full = [m addItemWithTitle:@"Open full panel" action:@selector(togglePanel) keyEquivalent:@""];
     full.target = self;
     NSMenuItem *repo = [m addItemWithTitle:[NSString stringWithFormat:@"Repo: %@", [[self repoPath] lastPathComponent] ?: @"none"] action:@selector(chooseRepo) keyEquivalent:@""];
@@ -1387,7 +1390,7 @@ static NSView *FlexSpace(void) {
   bg.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   p.contentView = bg;
   NSTextField *f = [[NSTextField alloc] initWithFrame:NSMakeRect(16, 34, 488, 28)];
-  f.placeholderString = @"Brief for Codex, Claude and Gemini. Return sends.";
+  f.placeholderString = @"Return runs the rules: fix security issues and bugs in your open file. Or type a brief.";
   f.font = [NSFont systemFontOfSize:15 weight:NSFontWeightMedium];
   f.bezeled = NO;
   f.drawsBackground = NO;
@@ -1409,6 +1412,8 @@ static NSView *FlexSpace(void) {
 - (void)toggleBrief {
   if (!self.brief) [self buildBrief];
   if (self.brief.isVisible) { [self.brief orderOut:nil]; return; }
+  NSRunningApplication *fa = NSWorkspace.sharedWorkspace.frontmostApplication;
+  if (fa.processIdentifier != getpid()) self.lastEditorApp = fa;
   // Under the menu bar icon; top centre of the main screen when the icon isn't placed yet.
   NSWindow *bw = self.item.button.window;
   NSRect s = (bw.screen ?: NSScreen.mainScreen).visibleFrame;
@@ -1423,7 +1428,7 @@ static NSView *FlexSpace(void) {
 
 - (void)sendBrief {
   NSString *text = [self.briefField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-  if (!text.length) return;
+  if (!text.length) text = [self rulesBrief];  // nothing typed: the built-in rules
   if (![self repoPath]) { self.briefStatus.stringValue = @"Pick a repo first: right-click the Halo icon > Repo."; return; }
   NSDictionary *req = @{@"mode" : @"fix", @"text" : text, @"agents" : @[ @"codex", @"claude", @"gemini" ], @"brief" : @YES, @"screen" : @YES, @"scope" : @"workspace"};
   NSString *json = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
@@ -1440,6 +1445,33 @@ static NSView *FlexSpace(void) {
       }
     });
   });
+}
+
+// The rules the three cursors follow when nothing is typed, kept in ~/.halo/rules.md so they
+// can be changed without a rebuild.
+- (NSString *)rulesBrief {
+  NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@".halo/rules.md"];
+  NSString *rules = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+  if (!rules.length) {
+    rules = @"Rules for the three cursors:\n"
+             "1. Work on the file open in the editor (named below). If it can't be found, use the most recently changed source file in the repo.\n"
+             "2. Scan it for security issues first (injection, unsafe eval or exec, hard-coded secrets, missing input checks, unsafe file or network use), then for real bugs.\n"
+             "3. Fix each issue with the smallest change that fixes it. Don't reformat, rename or refactor anything else.\n"
+             "4. Edit the file directly. Don't commit, don't add new files, don't change tests unless a fix needs it.\n"
+             "5. Your version will be compared with two other agents' versions, and the one most of you agree on wins, so fix what clearly needs fixing and skip matters of taste.\n";
+    [rules writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  }
+  NSString *front = @"";
+  NSRunningApplication *fa = NSWorkspace.sharedWorkspace.frontmostApplication;
+  if (fa.processIdentifier == getpid()) fa = self.lastEditorApp;
+  CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+  for (NSDictionary *w in (__bridge NSArray *)list)
+    if ([w[(id)kCGWindowOwnerPID] intValue] == fa.processIdentifier && [w[(id)kCGWindowLayer] intValue] == 0 && [w[(id)kCGWindowName] length]) {
+      front = w[(id)kCGWindowName];
+      break;
+    }
+  if (list) CFRelease(list);
+  return [NSString stringWithFormat:@"%@\nEditor window in front: \"%@\" (%@).", rules, front, fa.localizedName ?: @"unknown editor"];
 }
 
 // One line on the brief's job: each agent's state, then what was written.
