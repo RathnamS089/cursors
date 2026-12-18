@@ -929,6 +929,8 @@ static NSInteger ScopeIndex(NSString *s) {
 @property Composer *composer;
 // The panel's settings, all on the composer's rail.
 @property NSStackView *convBox;
+@property BOOL autoOn;
+@property CFTimeInterval lastQuietPoll;
 @property NSString *convSig;
 @property PillButton *repoPill, *agentsPill, *fixPill, *talkPill, *watchPill, *screenToggle, *speakToggle;
 @property NSMutableSet<NSString *> *agentsOn;  // ticked agents; only signed-in ones are sent
@@ -1024,6 +1026,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
   self.item.button.target = self;
   self.item.button.action = @selector(togglePanel);
 
+  self.autoOn = YES;
   [self buildPanel];
   self.snap = Core(fx_init());
   [self render];
@@ -1889,16 +1892,24 @@ static NSString *Names(NSArray *paths) {
 
 // Read the agents' logs off the main thread, once a second while Watch is showing.
 - (void)pollWatch {
-  if (![self.mode isEqual:@"watch"] || self.watchBusy || self.snapshotting || !self.panel.isVisible) return;
+  if (self.watchBusy || self.snapshotting) return;
+  // Watch on screen: every second, with screen checks. Otherwise Auto-talk still follows the
+  // logs every 5 seconds (no screen checks), so the agents keep talking while the panel is hidden.
+  BOOL shown = [self.mode isEqual:@"watch"] && self.panel.isVisible;
+  if (!shown) {
+    if (!self.autoOn || CACurrentMediaTime() - self.lastQuietPoll < 5) return;
+    self.lastQuietPoll = CACurrentMediaTime();
+  }
   self.watchBusy = YES;
   NSString *repo = self.watchRepoOnly ? ([self repoPath] ?: @"") : @"";
-  NSString *front = [self frontAppJSON];
+  NSString *front = shown ? [self frontAppJSON] : nil;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     // The core checks the screen only every few seconds, and only for an agent's window.
     if (front) fx_free(fx_watch_screen(front.UTF8String));
     NSDictionary *w = Core(fx_watch(repo.length ? repo.fileSystemRepresentation : ""));
     dispatch_async(dispatch_get_main_queue(), ^{
       self.watchBusy = NO;
+      self.autoOn = [w[@"auto"][@"on"] boolValue];
       if ([self.mode isEqual:@"watch"]) [self applyWatch:w];
     });
   });
