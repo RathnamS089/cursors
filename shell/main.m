@@ -1032,7 +1032,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
   [NSTimer scheduledTimerWithTimeInterval:0.2 target:self selector:@selector(pollTrace) userInfo:nil repeats:YES];
   [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(pollWatch) userInfo:nil repeats:YES];
   self.cursors = [[ACCursors alloc] init];
-  [NSUserDefaults.standardUserDefaults registerDefaults:@{@"agentCursors" : @YES}];
+  [NSUserDefaults.standardUserDefaults registerDefaults:@{@"agentCursors" : @YES, @"agentsDriveEditor" : @YES}];
   [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(pollCursors) userInfo:nil repeats:YES];
 
   // ⌥Space: show the panel and listen; press again to send.
@@ -1447,6 +1447,7 @@ static NSView *FlexSpace(void) {
   if (self.snapshotting || self.cursorsBusy) return;
   if (![NSUserDefaults.standardUserDefaults boolForKey:@"agentCursors"]) { [self.cursors hideAll]; return; }
   self.cursorsBusy = YES;
+  self.cursors.follow = [NSUserDefaults.standardUserDefaults boolForKey:@"agentsDriveEditor"];
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     NSDictionary *r = Core(fx_cursors(0));
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1455,6 +1456,11 @@ static NSView *FlexSpace(void) {
       if ([NSUserDefaults.standardUserDefaults boolForKey:@"agentCursors"]) [self.cursors apply:[c isKindOfClass:NSArray.class] ? c : @[]];
     });
   });
+}
+
+- (void)toggleDriveEditor {
+  NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+  [d setBool:![d boolForKey:@"agentsDriveEditor"] forKey:@"agentsDriveEditor"];
 }
 
 - (void)toggleCursors {
@@ -1535,6 +1541,11 @@ static NSView *FlexSpace(void) {
   curItem.toolTip = @"Show a colored pointer over your code editor where each agent is working: Codex white, Claude orange, Gemini multicolor";
   curItem.state = [NSUserDefaults.standardUserDefaults boolForKey:@"agentCursors"] ? NSControlStateValueOn : NSControlStateValueOff;
   [m addItem:curItem];
+  NSMenuItem *driveItem = [[NSMenuItem alloc] initWithTitle:@"Agents drive the editor" action:@selector(toggleDriveEditor) keyEquivalent:@""];
+  driveItem.target = self;
+  driveItem.toolTip = @"When an agent's edit lands and your editor is in front, open that file at the changed line and put the agent's pointer on it. Waits until you've left mouse and keyboard alone for 3 seconds.";
+  driveItem.state = [NSUserDefaults.standardUserDefaults boolForKey:@"agentsDriveEditor"] ? NSControlStateValueOn : NSControlStateValueOff;
+  [m addItem:driveItem];
   NSMenuItem *deep = [[NSMenuItem alloc] initWithTitle:@"Deep search" action:@selector(toggleDeep) keyEquivalent:@""];
   deep.target = self;
   deep.toolTip = @"More review rounds and higher effort";

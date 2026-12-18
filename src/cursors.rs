@@ -9,7 +9,10 @@
 //! the pointer in its color (cross-agent work).
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use crate::watch::Session;
 
@@ -17,6 +20,77 @@ use crate::watch::Session;
 const SHOW_MS: u128 = 45 * 1000;
 /// Another agent counts as working the same file if it touched it this recently.
 const CROSS_MS: u128 = 5 * 60 * 1000;
+
+/// An edit this recent makes the editor jump to it (the panel decides whether it may).
+const FRESH_EDIT_MS: u128 = 20 * 1000;
+/// Files larger than this are not kept for line tracking.
+const MAX_TRACK: u64 = 2 * 1024 * 1024;
+
+/// The 1-based line where `new` first differs from `old` (the line an edit landed on).
+pub fn first_diff(old: &str, new: &str) -> usize {
+    let (mut a, mut b) = (old.lines(), new.lines());
+    let mut n = 1;
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) if x == y => n += 1,
+            (None, None) => return 1,
+            _ => return n,
+        }
+    }
+}
+
+/// The new-side start line of the last hunk in `git diff -U0` output.
+pub fn last_hunk(diff: &str) -> Option<usize> {
+    diff.lines()
+        .filter(|l| l.starts_with("@@"))
+        .filter_map(|l| l.split(" +").nth(1)?.split([',', ' ']).next()?.parse::<usize>().ok())
+        .last()
+        .map(|n| n.max(1))
+}
+
+struct Seen {
+    mtime: u128,
+    text: String,
+    line: usize,
+}
+
+fn seen() -> &'static Mutex<HashMap<String, Seen>> {
+    static S: OnceLock<Mutex<HashMap<String, Seen>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The line of the latest change to `path`, and the file's change time (ms). Compares with the
+/// copy kept from the last look; the first look asks git for the last changed hunk.
+fn changed_line(path: &str) -> Option<(usize, u128)> {
+    let md = std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= MAX_TRACK)?;
+    let mtime = md.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis();
+    let mut map = seen().lock().unwrap();
+    if let Some(s) = map.get(path) {
+        if s.mtime == mtime {
+            return Some((s.line, mtime));
+        }
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let line = match map.get(path) {
+        Some(s) => first_diff(&s.text, &text),
+        None => {
+            let dir = Path::new(path).parent()?;
+            let out = std::process::Command::new("git")
+                .args(["diff", "-U0", "--no-color", "--"])
+                .arg(path)
+                .current_dir(dir)
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok();
+            out.and_then(|o| last_hunk(&String::from_utf8_lossy(&o.stdout))).unwrap_or(1)
+        }
+    };
+    if map.len() > 200 {
+        map.clear();
+    }
+    map.insert(path.to_string(), Seen { mtime, text, line });
+    Some((line, mtime))
+}
 
 /// sRGB colors per agent; Gemini has four, drawn as a sweep.
 pub fn colors(agent: &str) -> Vec<&'static str> {
@@ -132,6 +206,9 @@ pub fn presences(sessions: &[Session], now: u128) -> Value {
             .map(|o| json!({ "agent": o.agent, "name": name(&o.agent), "colors": agent_colors(&o.agent, o.model.as_deref()) }))
             .collect();
         let folder = s.cwd.as_deref().map(base).unwrap_or_default();
+        // Where the edit landed, and whether it is fresh enough for the editor to jump to it.
+        let (line, changed) = if verb == "editing" { changed_line(&path).map(|(l, m)| (Some(l), Some(m))).unwrap_or((None, None)) } else { (None, None) };
+        let fresh = changed.map(|m| now.saturating_sub(m) < FRESH_EDIT_MS).unwrap_or(false);
         out.push(json!({
             "agent": s.agent,
             "name": name(&s.agent),
@@ -143,6 +220,8 @@ pub fn presences(sessions: &[Session], now: u128) -> Value {
             "folder": folder,
             "live": live,
             "with": with,
+            "line": line,
+            "changed_at": if fresh { changed.map(|m| m as u64) } else { None },
         }));
     }
     json!({ "cursors": out })
@@ -207,6 +286,17 @@ mod tests {
         assert_eq!(agent_colors("codex", Some("gemini-4-neon")).len(), 5);
         assert_eq!(agent_colors("codex", None), vec!["#FFFFFF"]);
         assert_eq!(agent_colors("claude", Some("gpt-6")), vec!["#E8743B"], "only Codex mixes");
+    }
+
+    #[test]
+    fn edit_lines() {
+        assert_eq!(first_diff("a\nb\nc\n", "a\nB\nc\n"), 2);
+        assert_eq!(first_diff("a\nb\n", "a\nb\nc\n"), 3);
+        assert_eq!(first_diff("a\n", "a\n"), 1);
+        let d = "diff --git a/x b/x\n@@ -3 +3 @@ x\n-a\n+b\n@@ -40,2 +41,5 @@ fn\n+c\n";
+        assert_eq!(last_hunk(d), Some(41));
+        assert_eq!(last_hunk("@@ -5,2 +0,0 @@\n"), Some(1));
+        assert_eq!(last_hunk(""), None);
     }
 
     #[test]

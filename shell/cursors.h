@@ -1,11 +1,16 @@
 // Agent cursors: one colored pointer per working agent, drawn in click-through overlay windows
 // over the code editor window that shows the file the agent is on (from fx_cursors).
 // Codex white, Claude orange, Gemini Google's four colors. A ring in another agent's color
-// marks cross-agent work on the same file. Nothing here clicks or types; the overlays ignore
-// the mouse and never take focus.
+// marks cross-agent work on the same file. The overlays ignore the mouse and never take focus.
+//
+// Agents drive the editor (on by default): when an agent's edit lands and your editor is in
+// front and you've left mouse and keyboard alone for a few seconds, the editor opens that file
+// at the changed line (through its own open-file URL or command, never keystrokes) and the
+// agent's pointer moves onto that line.
 //
 // Included once, from main.m (and from the offscreen look check). Self-contained on purpose.
 #pragma once
+#import <ApplicationServices/ApplicationServices.h>
 #import <Cocoa/Cocoa.h>
 
 static NSColor *ACColor(NSString *hex) {
@@ -72,7 +77,8 @@ static NSBezierPath *ACArrow(void) {
   NSString *model = [i[@"model"] isKindOfClass:NSString.class] ? i[@"model"] : nil;
   if (model.length) who = [who stringByAppendingFormat:@" (%@)", model.length > 18 ? [[model substringToIndex:17] stringByAppendingString:@"…"] : model];
   NSString *t = [NSString stringWithFormat:@"%@ · %@ %@", who, i[@"verb"] ?: @"on",
-                                           [i[@"verb"] isEqual:@"running in"] ? (i[@"folder"] ?: i[@"file"]) : i[@"file"]];
+                                           [i[@"verb"] isEqual:@"running in"] ? (i[@"folder"] ?: i[@"file"])
+                                           : ([i[@"line"] isKindOfClass:NSNumber.class] ? [NSString stringWithFormat:@"%@:%@", i[@"file"], i[@"line"]] : i[@"file"])];
   NSMutableArray *with = [NSMutableArray array];
   for (NSDictionary *w in i[@"with"]) if (w[@"name"]) [with addObject:w[@"name"]];
   if (with.count) t = [t stringByAppendingFormat:@"  + %@", [with componentsJoinedByString:@", "]];
@@ -202,13 +208,22 @@ static BOOL ACIsEditor(NSString *bundle, NSString *name) {
 // that, its project folder), at a slot in the editor area. Hidden when another window covers it.
 @interface ACCursors : NSObject
 @property(strong) NSMutableDictionary<NSString *, NSPanel *> *panels;
+@property BOOL follow;                        // agents drive the editor
+@property(strong) NSMutableSet *jumped;       // "agent|path|changed_at" already shown
+@property(strong) NSDate *lastJump;
+@property(copy) NSString *caretAgent;         // whose pointer rides the editor's caret
+@property pid_t caretPid;
 - (void)apply:(NSArray *)cursors;
 - (void)hideAll;
 @end
 
 @implementation ACCursors
 - (instancetype)init {
-  if ((self = [super init])) self.panels = [NSMutableDictionary dictionary];
+  if ((self = [super init])) {
+    self.panels = [NSMutableDictionary dictionary];
+    self.jumped = [NSMutableSet set];
+    self.follow = YES;
+  }
   return self;
 }
 
@@ -249,10 +264,10 @@ static NSArray *ACWindows(NSArray **allOut) {
     if (pid == me) continue;
     CGRect b;
     if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &b) || b.size.width < 200) continue;
-    NSDictionary *e = @{@"b" : [NSValue valueWithRect:NSRectFromCGRect(b)], @"pid" : @(pid),
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    NSDictionary *e = @{@"b" : [NSValue valueWithRect:NSRectFromCGRect(b)], @"pid" : @(pid), @"bundle" : app.bundleIdentifier ?: @"",
                         @"title" : [w[(id)kCGWindowName] isKindOfClass:NSString.class] ? w[(id)kCGWindowName] : @""};
     [all addObject:e];
-    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     if (ACIsEditor(app.bundleIdentifier, app.localizedName ?: w[(id)kCGWindowOwnerName])) [eds addObject:e];
   }
   if (list) CFRelease(list);
@@ -262,6 +277,87 @@ static NSArray *ACWindows(NSArray **allOut) {
 
 static BOOL ACTitleHas(NSString *title, NSString *word) {
   return word.length && [title rangeOfString:word options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+// Open `path` at `line` in the editor app `bundle`, through the editor's own way of opening a
+// file at a line. NO when that editor has none (the pointer still shows).
+static BOOL ACReveal(NSString *bundle, NSString *path, long line) {
+  NSDictionary *schemes = @{@"com.microsoft.VSCode" : @"vscode", @"com.microsoft.VSCodeInsiders" : @"vscode-insiders",
+                            @"com.vscodium" : @"vscodium", @"com.todesktop.230313mzl4w4u92" : @"cursor",
+                            @"com.exafunction.windsurf" : @"windsurf", @"com.google.antigravity" : @"antigravity",
+                            @"dev.zed.Zed" : @"zed", @"dev.zed.Zed-Preview" : @"zed"};
+  NSString *scheme = schemes[bundle];
+  NSString *enc = [path stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet];
+  if (scheme && enc) {
+    NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"%@://file%@:%ld:1", scheme, enc, line]];
+    NSURL *app = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:bundle];
+    if (!u || !app) return NO;
+    NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+    cfg.activates = NO;
+    [NSWorkspace.sharedWorkspace openURLs:@[ u ] withApplicationAtURL:app configuration:cfg completionHandler:nil];
+    return YES;
+  }
+  NSString *tool = nil;
+  NSArray *args = nil;
+  if ([bundle isEqual:@"com.apple.dt.Xcode"]) {
+    tool = @"/usr/bin/xed";
+    args = @[ @"-l", [NSString stringWithFormat:@"%ld", line], path ];
+  } else if ([bundle hasPrefix:@"com.sublimetext"]) {
+    NSURL *app = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:bundle];
+    tool = [app.path stringByAppendingPathComponent:@"Contents/SharedSupport/bin/subl"];
+    args = @[ [NSString stringWithFormat:@"%@:%ld", path, line] ];
+  }
+  if (!tool || ![NSFileManager.defaultManager isExecutableFileAtPath:tool]) return NO;
+  NSTask *t = [[NSTask alloc] init];
+  t.executableURL = [NSURL fileURLWithPath:tool];
+  t.arguments = args;
+  t.standardOutput = t.standardError = NSFileHandle.fileHandleWithNullDevice;
+  return [t launchAndReturnError:nil];
+}
+
+// The editor's text caret on screen (top-left origin), when macOS lets Halo read it.
+static BOOL ACCaret(pid_t pid, NSRect *out) {
+  if (!AXIsProcessTrusted()) return NO;
+  AXUIElementRef app = AXUIElementCreateApplication(pid);
+  CFTypeRef focused = NULL, range = NULL, bounds = NULL;
+  BOOL ok = NO;
+  if (AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focused) == kAXErrorSuccess && focused &&
+      AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute, &range) == kAXErrorSuccess && range &&
+      AXUIElementCopyParameterizedAttributeValue(focused, kAXBoundsForRangeParameterizedAttribute, range, &bounds) == kAXErrorSuccess &&
+      bounds) {
+    CGRect r;
+    if (AXValueGetValue(bounds, kAXValueTypeCGRect, &r) && r.size.height > 0 && r.size.height < 80) {
+      *out = NSRectFromCGRect(r);
+      ok = YES;
+    }
+  }
+  if (bounds) CFRelease(bounds);
+  if (range) CFRelease(range);
+  if (focused) CFRelease(focused);
+  CFRelease(app);
+  return ok;
+}
+
+// Seconds since your last key press, click or mouse move.
+static double ACIdle(void) {
+  return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
+}
+
+// Agents drive the editor: the freshest new edit whose editor is in front, at most every 2 s,
+// and only after you've been hands-off for 3 s.
+- (void)maybeJump:(NSDictionary *)c window:(NSDictionary *)win {
+  if (!self.follow || ![c[@"changed_at"] isKindOfClass:NSNumber.class] || ![c[@"line"] isKindOfClass:NSNumber.class]) return;
+  NSString *key = [NSString stringWithFormat:@"%@|%@|%@", c[@"agent"], c[@"path"], c[@"changed_at"]];
+  if ([self.jumped containsObject:key]) return;
+  if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != [win[@"pid"] intValue]) return;
+  if (ACIdle() < 3 || (self.lastJump && -self.lastJump.timeIntervalSinceNow < 2)) return;
+  [self.jumped addObject:key];
+  if (self.jumped.count > 500) [self.jumped removeAllObjects];
+  if (ACReveal(win[@"bundle"], c[@"path"], [c[@"line"] longValue])) {
+    self.lastJump = [NSDate date];
+    self.caretAgent = c[@"agent"];
+    self.caretPid = [win[@"pid"] intValue];
+  }
 }
 
 - (void)apply:(NSArray *)cursors {
@@ -284,6 +380,15 @@ static BOOL ACTitleHas(NSString *title, NSString *word) {
     int slot = [slots[win[@"b"]] intValue];
     slots[win[@"b"]] = @(slot + 1);
     NSPoint tipCG = NSMakePoint(b.origin.x + b.size.width * 0.42, b.origin.y + MIN(120, b.size.height * 0.25) + slot * 52);
+    [self maybeJump:c window:win];
+    // After a jump the agent's pointer rides the caret on its line, until you touch anything.
+    if ([agent isEqual:self.caretAgent] && self.lastJump && ACIdle() >= -self.lastJump.timeIntervalSinceNow - 0.5) {
+      NSRect caret;
+      if (self.caretPid == [win[@"pid"] intValue] && ACCaret(self.caretPid, &caret) && NSPointInRect(caret.origin, b))
+        tipCG = NSMakePoint(caret.origin.x + 2, NSMidY(caret));
+    } else if ([agent isEqual:self.caretAgent]) {
+      self.caretAgent = nil;
+    }
     if (tipCG.y > NSMaxY(b) - 40) continue;
 
     // Covered? The first normal window under the tip, front to back, must be this one.
