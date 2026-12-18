@@ -950,6 +950,7 @@ static NSInteger ScopeIndex(NSString *s) {
 @property(strong) NSTextField *briefField;
 @property(strong) NSTextField *briefStatus;
 @property(copy) NSString *briefJob;
+@property(copy) NSArray *lastCursors;
 @property(strong) NSRunningApplication *lastEditorApp;  // the app in front before Halo's box opened
 @property BOOL cursorsBusy;
 @property BOOL snapshotting;  // `--snapshot`: building views for the layout check only
@@ -1043,6 +1044,10 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
   self.cursors = [[ACCursors alloc] init];
   [NSUserDefaults.standardUserDefaults registerDefaults:@{@"agentCursors" : @YES, @"agentsDriveEditor" : @YES}];
   [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(pollCursors) userInfo:nil repeats:YES];
+  // Between polls the pointers keep moving on their own clocks.
+  [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
+    if (self.lastCursors.count && !self.cursorsBusy && [NSUserDefaults.standardUserDefaults boolForKey:@"agentCursors"]) [self.cursors apply:self.lastCursors];
+  }];
 
   // ⌥Space: show the panel and listen; press again to send.
   EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
@@ -1608,7 +1613,8 @@ static NSView *FlexSpace(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
       self.cursorsBusy = NO;
       NSArray *c = [r isKindOfClass:NSDictionary.class] ? r[@"cursors"] : nil;
-      if ([NSUserDefaults.standardUserDefaults boolForKey:@"agentCursors"]) [self.cursors apply:[c isKindOfClass:NSArray.class] ? c : @[]];
+      self.lastCursors = [c isKindOfClass:NSArray.class] ? c : @[];
+      if ([NSUserDefaults.standardUserDefaults boolForKey:@"agentCursors"]) [self.cursors apply:self.lastCursors];
     });
   });
 }

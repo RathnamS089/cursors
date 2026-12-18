@@ -357,10 +357,8 @@ pub fn submit(req: Request) -> Value {
 /// An agent finished its fix: write its points into the repo for the IDE, and once every
 /// agent is done, apply what two or more of them agree on (consensus.rs).
 fn after_fix(id: &str, agent: &str, repo: &Path) {
-    let Some((job, run)) = find_run(id, agent) else { return };
-    let reviews: Vec<(String, String, String)> = run.reviews.iter().map(|r| (r.by.clone(), r.verdict.clone(), r.notes.clone())).collect();
-    let md = crate::consensus::points_md(agent, &job.text, &run.state, &run.files, &run.stat, &run.reply, &reviews);
-    crate::consensus::write_points(repo, id, agent, &md);
+    // Results stay in memory: no .md hand-off files, the diffs are clustered straight away.
+    let Some((job, _run)) = find_run(id, agent) else { return };
     // Re-cluster every time an agent finishes and write whatever is decided (consensus.rs);
     // the last agent to finish also settles the spots nobody agreed on.
     let (todo, all_done) = {

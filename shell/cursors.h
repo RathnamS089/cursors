@@ -452,12 +452,16 @@ static void ACTap(NSPanel *p) {
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [ring removeFromSuperlayer]; });
 }
 
-// Where an agent's pointer goes next in window `b`: something named after its file first
-// (its row in the file tree, its tab), otherwise the next control on its own walk round the IDE.
+// Where an agent's pointer goes next: each agent on its own clock and its own random walk inside
+// the editor window. Mostly the editor's real controls; now and then a free spot in the text.
+// Things named after its file (its tab, its row in the file tree) it really presses, through
+// Accessibility (AXPress, which opens the file without moving your mouse). Nothing else is pressed:
+// a random press in an IDE can close, archive or delete things.
 - (NSValue *)touchFor:(NSDictionary *)c agent:(NSString *)agent window:(NSDictionary *)win order:(int)order {
   pid_t pid = [win[@"pid"] intValue];
+  NSRect b = [win[@"b"] rectValue];
   if (pid != self.axPid || !self.axAt || -self.axAt.timeIntervalSinceNow > 3) {
-    self.axCache = ACAXElements(pid, [win[@"b"] rectValue]);
+    self.axCache = ACAXElements(pid, b);
     self.axPid = pid;
     self.axAt = [NSDate date];
   }
@@ -465,21 +469,37 @@ static void ACTap(NSPanel *p) {
   NSDictionary *t = self.tour[agent];
   if (t && [t[@"until"] timeIntervalSinceNow] > 0) return t[@"tip"];
   NSArray *els = self.axCache;
-  if (!els.count) return nil;
   NSString *file = [c[@"file"] isKindOfClass:NSString.class] ? c[@"file"] : @"";
   NSMutableArray *mine = [NSMutableArray array];
   if (file.length)
     for (NSDictionary *e in els) if ([e[@"t"] rangeOfString:file options:NSCaseInsensitiveSearch].location != NSNotFound) [mine addObject:e];
-  long idx = [t[@"idx"] longValue] + 1;
-  NSDictionary *pick;
-  if (mine.count && idx % 3 != 2) pick = mine[(idx + order) % mine.count];
-  else pick = els[(NSUInteger)((idx * 7919 + order * 104729 + agent.hash) % els.count)];
-  NSRect f = [pick[@"f"] rectValue];
-  CGFloat x = [pick[@"role"] isEqual:@"AXTextArea"] ? f.origin.x + MIN(f.size.width * 0.3, 160) + order * 30 : NSMidX(f);
-  NSValue *tip = [NSValue valueWithPoint:NSMakePoint(x, MIN(NSMidY(f), f.origin.y + 40))];
-  double stay = 1.1 + 0.35 * order;
-  self.tour[agent] = @{@"tip" : tip, @"until" : [NSDate dateWithTimeIntervalSinceNow:stay], @"idx" : @(idx), @"tap" : @YES};
-  return tip;
+  NSPoint tip;
+  uint32_t roll = arc4random_uniform(100);
+  if (mine.count && roll < 30) {
+    NSDictionary *pick = mine[arc4random_uniform((uint32_t)mine.count)];
+    NSRect f = [pick[@"f"] rectValue];
+    tip = NSMakePoint(NSMidX(f), NSMidY(f));
+    // A real press, only on its own file, only when you're hands-off and the editor is in front.
+    if (ACIdle() > 2 && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid) {
+      AXUIElementRef app = AXUIElementCreateApplication(pid);
+      AXUIElementRef hit = NULL;
+      if (AXUIElementCopyElementAtPosition(app, tip.x, tip.y, &hit) == kAXErrorSuccess && hit) {
+        AXUIElementPerformAction(hit, kAXPressAction);
+        CFRelease(hit);
+      }
+      CFRelease(app);
+    }
+  } else if (els.count && roll < 80) {
+    NSRect f = [els[arc4random_uniform((uint32_t)els.count)][@"f"] rectValue];
+    tip = NSMakePoint(f.origin.x + arc4random_uniform((uint32_t)MAX(1, f.size.width)), NSMidY(f));
+  } else {
+    tip = NSMakePoint(b.origin.x + 40 + arc4random_uniform((uint32_t)MAX(1, b.size.width - 120)),
+                      b.origin.y + 60 + arc4random_uniform((uint32_t)MAX(1, b.size.height - 140)));
+  }
+  double stay = 0.6 + arc4random_uniform(1400) / 1000.0;  // each agent its own rhythm
+  NSValue *v = [NSValue valueWithPoint:tip];
+  self.tour[agent] = @{@"tip" : v, @"until" : [NSDate dateWithTimeIntervalSinceNow:stay]};
+  return v;
 }
 
 // Agents drive the editor: the freshest new edit whose editor is in front, at most every 2 s,
