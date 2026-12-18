@@ -335,6 +335,7 @@ static NSImage *Symbol(NSString *name, CGFloat size, NSFontWeight w, NSString *d
 static NSAttributedString *PillTitle(NSString *label, BOOL chevron) {
   NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
   p.lineBreakMode = NSLineBreakByTruncatingMiddle;
+  p.alignment = NSTextAlignmentCenter;
   NSDictionary *at = @{NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightMedium],
                        NSForegroundColorAttributeName : NSColor.labelColor, NSParagraphStyleAttributeName : p};
   NSMutableAttributedString *t = [[NSMutableAttributedString alloc] initWithString:label attributes:at];
@@ -920,6 +921,11 @@ static NSView *Card(NSArray<NSView *> *views, CGFloat spacing) {
   s.layer.cornerRadius = 14;
   s.layer.borderWidth = 1;
   s.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.12].CGColor;
+  // Wrapping text and stacked rows fill the card's width (less its insets), so nothing runs
+  // past the right edge.
+  for (NSView *v in views)
+    if ([v isKindOfClass:NSTextField.class] || ([v isKindOfClass:NSStackView.class] && ((NSStackView *)v).orientation == NSUserInterfaceLayoutOrientationVertical))
+      [v.widthAnchor constraintEqualToAnchor:s.widthAnchor constant:-28].active = YES;
   return s;
 }
 
@@ -1166,8 +1172,11 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   [self.agentsPill invalidateIntrinsicContentSize];
 }
 
+// The composer sits at the bottom of the panel, so its menus open upwards, over the panel.
 - (void)popUp:(NSMenu *)m under:(NSView *)v {
-  [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, v.bounds.size.height + 4) inView:v];
+  [m update];
+  CGFloat y = v.isFlipped ? -(m.size.height + 4) : v.bounds.size.height + m.size.height + 4;
+  [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, y) inView:v];
 }
 
 - (void)openRepoMenu {
@@ -1614,6 +1623,8 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   s.orientation = NSUserInterfaceLayoutOrientationVertical;
   s.alignment = NSLayoutAttributeLeading;
   s.spacing = 5;
+  for (NSView *l in v)
+    if ([l isKindOfClass:NSTextField.class]) [l.widthAnchor constraintEqualToAnchor:s.widthAnchor].active = YES;
   return s;
 }
 
