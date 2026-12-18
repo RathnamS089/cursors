@@ -1,11 +1,11 @@
-# Build Fix This.app: the Rust core (cargo) linked into the Objective-C shell (clang).
+# Build Halo.app: the Rust core (cargo) linked into the Objective-C shell (clang).
 # Needs rustup's cargo (Homebrew's cargo on this Mac is broken) and the Command Line Tools.
 CARGO ?= $(HOME)/.cargo/bin/cargo
-APP := build/Fix This.app
+APP := build/Halo.app
 CORE := target/release/libfixcore.a
 FRAMEWORKS := -framework Cocoa -framework QuartzCore -framework Speech -framework AVFoundation -framework Carbon
 
-.PHONY: app core install run test clean
+.PHONY: app core install run test clean snapshot
 
 app: $(APP)
 
@@ -14,18 +14,25 @@ core:
 
 $(APP): core shell/main.m shell/fixcore.h shell/Info.plist
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
-	clang -O2 -fobjc-arc -Wall -mmacosx-version-min=14.0 shell/main.m $(CORE) $(FRAMEWORKS) -o "$(APP)/Contents/MacOS/FixThis"
+	clang -O2 -fobjc-arc -Wall -mmacosx-version-min=14.0 shell/main.m $(CORE) $(FRAMEWORKS) -o "$(APP)/Contents/MacOS/Halo"
 	cp shell/Info.plist "$(APP)/Contents/Info.plist"
 	[ ! -f shell/AppIcon.icns ] || cp shell/AppIcon.icns "$(APP)/Contents/Resources/"
 	codesign --force --sign - "$(APP)"
 
 install: app
 	mkdir -p "$(HOME)/Applications"
-	rm -rf "$(HOME)/Applications/Fix This.app"
+	rm -rf "$(HOME)/Applications/Halo.app"
 	cp -R "$(APP)" "$(HOME)/Applications/"
 
 run: install
-	open "$(HOME)/Applications/Fix This.app"
+	open "$(HOME)/Applications/Halo.app"
+
+# Offscreen layout check: builds the panel with made-up data in each mode and writes PNGs.
+# Starts no agents, no screen capture, no microphone or speech.
+SHOTS ?= $(HOME)/Agent-dock/fix-this-shots
+snapshot: app
+	mkdir -p "$(SHOTS)"
+	"$(APP)/Contents/MacOS/Halo" --snapshot "$(SHOTS)"
 
 test:
 	$(CARGO) test --release

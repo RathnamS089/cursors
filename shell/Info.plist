@@ -2,10 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Fix This</string>
-  <key>CFBundleDisplayName</key><string>Fix This</string>
-  <key>CFBundleIdentifier</key><string>local.fixthis.app</string>
-  <key>CFBundleExecutable</key><string>FixThis</string>
+  <key>CFBundleName</key><string>Halo</string>
+  <key>CFBundleDisplayName</key><string>Halo</string>
+  <key>CFBundleIdentifier</key><string>com.rathnams.halo</string>
+  <key>CFBundleExecutable</key><string>Halo</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
@@ -13,8 +13,8 @@
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>Fix This listens while you hold the talk shortcut, so you can say "fix this" or ask an agent a question.</string>
-  <key>NSSpeechRecognitionUsageDescription</key><string>Fix This turns your voice into text on this Mac.</string>
-  <key>NSAppleEventsUsageDescription</key><string>Fix This opens Terminal to sign an agent in with its own account.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Halo listens while you hold the talk shortcut, so you can say "fix this" or ask an agent a question.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>Halo turns your voice into text on this Mac.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Halo opens Terminal to sign an agent in with its own account.</string>
 </dict>
 </plist>

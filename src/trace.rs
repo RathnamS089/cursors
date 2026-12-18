@@ -1,7 +1,7 @@
 //! Trace spans for each run (job): what every agent did and when, for the panel's timeline.
 //! A span is one step: the agent as a whole, one CLI turn (model), a tool or command it ran,
 //! a file it read or edited, a git step, a cross-review, a merge. Times are milliseconds from
-//! the start of the job. Spans come from Fix This's own steps and from the agent CLIs' JSON
+//! the start of the job. Spans come from Halo's own steps and from the agent CLIs' JSON
 //! event streams, read line by line as the CLIs run.
 
 use crate::util::now_ms;

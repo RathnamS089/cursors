@@ -12,4 +12,8 @@ void fx_refresh_sign_in(void);
 char *fx_login_command(const char *agent);
 void fx_clear_talk(void);
 char *fx_trace(void);
+char *fx_watch(const char *repo);
+char *fx_watch_goal(const char *request_json);
+void fx_watch_remove_goal(unsigned int id);
+char *fx_watch_fixture(void);
 void fx_free(char *s);

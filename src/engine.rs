@@ -337,7 +337,7 @@ fn fix_prompt(agent: &str, text: &str, image: Option<&Path>, feedback: Option<&R
             r.notes
         ));
     }
-    p.push("Make the smallest change that fixes it. Do not commit; Fix This commits for you. Finish with what you changed in at most 3 plain sentences.".into());
+    p.push("Make the smallest change that fixes it. Do not commit; Halo commits for you. Finish with what you changed in at most 3 plain sentences.".into());
     p.join("\n\n")
 }
 
@@ -356,7 +356,7 @@ fn fix_run(id: &str, agent: &str, repo: &Path, base: &str, text: &str, image: Op
         r.worktree = Some(wt.clone());
         r.base_commit = base_commit.clone();
     });
-    let title = format!("Fix This: {}", text.lines().next().unwrap_or("").chars().take(60).collect::<String>());
+    let title = format!("Halo: {}", text.lines().next().unwrap_or("").chars().take(60).collect::<String>());
     let mut feedback: Option<Review> = None;
     for round in 1..=max_rounds {
         with_run(id, agent, |r| {
@@ -527,7 +527,7 @@ pub fn accept(job: &str, agent: &str) -> Value {
         return json!({ "ok": false, "error": "That fix has no branch." });
     };
     let repo = PathBuf::from(&j.repo);
-    let msg = format!("Fix This: {} ({})", j.text.lines().next().unwrap_or("").chars().take(60).collect::<String>(), label(agent));
+    let msg = format!("Halo: {} ({})", j.text.lines().next().unwrap_or("").chars().take(60).collect::<String>(), label(agent));
     let parent = trace::agent_span(job, agent);
     let ms = trace::open(job, parent.as_deref(), &format!("merge → {}", j.base), "io", Some(branch.clone()));
     let merged = git::merge(&repo, &branch, &j.base, &msg);

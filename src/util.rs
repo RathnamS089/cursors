@@ -12,11 +12,40 @@ pub fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
 }
 
-/// ~/.fix-this (override with FIX_THIS_HOME): config, screenshots, run logs, worktrees.
+/// ~/.halo (override with HALO_HOME, or the older FIX_THIS_HOME): config, screenshots, run
+/// logs, worktrees. The first time, a copy of the old ~/.fix-this is made there; the old
+/// folder is left as it is.
 pub fn state_dir() -> PathBuf {
-    let d = std::env::var("FIX_THIS_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".fix-this"));
+    if let Ok(d) = std::env::var("HALO_HOME").or_else(|_| std::env::var("FIX_THIS_HOME")) {
+        let d = PathBuf::from(d);
+        let _ = fs::create_dir_all(&d);
+        return d;
+    }
+    let d = home().join(".halo");
+    if !d.exists() {
+        let old = home().join(".fix-this");
+        if old.is_dir() {
+            let _ = copy_dir(&old, &d);
+        }
+    }
     let _ = fs::create_dir_all(&d);
     d
+}
+
+/// Copy a folder recursively (files and folders; links are skipped).
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for e in fs::read_dir(from)? {
+        let e = e?;
+        let t = e.file_type()?;
+        let dest = to.join(e.file_name());
+        if t.is_dir() {
+            copy_dir(&e.path(), &dest)?;
+        } else if t.is_file() {
+            fs::copy(e.path(), dest)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn sub_dir(name: &str) -> PathBuf {

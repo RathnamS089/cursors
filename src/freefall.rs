@@ -55,7 +55,7 @@ fn observe(bin: &PathBuf, out_base: &PathBuf, timeout: Duration) -> Result<PathB
     };
     let result = (|| {
         send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-            "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"fix-this","version":"0.1"}}}))
+            "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"halo","version":"0.1"}}}))
             .map_err(|e| e.to_string())?;
         wait(1)?;
         send(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).map_err(|e| e.to_string())?;
@@ -92,6 +92,6 @@ pub fn capture(id: &str) -> Result<(PathBuf, &'static str), String> {
     let ok = Command::new("/usr/sbin/screencapture").args(["-x", "-m", "-t", "png"]).arg(&file).status();
     match ok {
         Ok(s) if s.success() && file.exists() => Ok((file, "screencapture")),
-        _ => Err("Could not capture the screen. Allow Fix This in System Settings > Privacy & Security > Screen Recording.".into()),
+        _ => Err("Could not capture the screen. Allow Halo in System Settings > Privacy & Security > Screen Recording.".into()),
     }
 }

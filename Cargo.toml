@@ -2,7 +2,7 @@
 name = "fixcore"
 version = "0.1.0"
 edition = "2021"
-description = "Fix This core: runs Claude Code, Codex and Gemini (agy) on a bug you point at, each on its own branch"
+description = "Halo core: runs Claude Code, Codex and Gemini (agy) on a bug you point at, each on its own branch"
 license = "MIT"
 
 [lib]

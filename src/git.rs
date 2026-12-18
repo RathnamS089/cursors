@@ -1,4 +1,4 @@
-//! Git: one worktree and branch per fix, kept outside the person's repo in ~/.fix-this/worktrees.
+//! Git: one worktree and branch per fix, kept outside the person's repo in ~/.halo/worktrees.
 
 use crate::util::{state_dir, sub_dir};
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ pub fn worktree_path(repo: &Path, job: &str, agent: &str) -> PathBuf {
 }
 
 pub fn branch_name(job: &str, agent: &str) -> String {
-    format!("fix-this/{job}-{agent}")
+    format!("halo/{job}-{agent}")
 }
 
 /// A new worktree on a new branch from `base` for one agent's fix.
@@ -49,8 +49,8 @@ pub fn commit_all(wt: &Path, agent_label: &str, agent: &str, title: &str) -> Res
     if git(wt, &["diff", "--cached", "--name-only"])?.is_empty() {
         return Ok(None);
     }
-    let name = format!("user.name={agent_label} via Fix This");
-    let email = format!("user.email={agent}@fix-this.local");
+    let name = format!("user.name={agent_label} via Halo");
+    let email = format!("user.email={agent}@halo.local");
     git(wt, &["-c", &name, "-c", &email, "commit", "-q", "-m", title])?;
     git(wt, &["rev-parse", "HEAD"]).map(Some)
 }
