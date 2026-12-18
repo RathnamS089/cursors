@@ -97,6 +97,18 @@ struct Screen {
     /// Per lane: the app to bring forward to type into it, and when it was last in front.
     apps: HashMap<String, (String, u128)>,
     note: Option<String>,
+    /// After a failure (Freefall missing, no frame), wait before trying again.
+    retry_at: u128,
+}
+
+/// After a failed screen check, wait this long before the next one.
+const RETRY_MS: u128 = 60_000;
+
+/// Screen Recording isn't allowed: say so, and don't start Freefall (it would only fail, and
+/// could make macOS ask again and again).
+pub fn no_permission() -> Value {
+    screen().lock().unwrap().note = Some("Allow Screen Recording for Halo (System Settings > Privacy & Security) to let Watch see agents' windows.".into());
+    json!({ "ok": true, "checking": false })
 }
 
 fn screen() -> &'static Mutex<Screen> {
@@ -157,7 +169,7 @@ pub fn tick(front: FrontApp, recent: Vec<String>) -> Value {
             s.note = Some("Screen checks are off (watch_screen_secs is 0 in ~/.halo/config.json).".into());
             return json!({ "ok": true, "checking": false });
         }
-        if s.busy || now.saturating_sub(s.last_tick) < secs as u128 * 1000 {
+        if s.busy || now.saturating_sub(s.last_tick) < secs as u128 * 1000 || now < s.retry_at {
             return json!({ "ok": true, "checking": s.busy });
         }
         let Some(lane) = lane_for(&front, &recent) else { return json!({ "ok": true, "checking": false }) };
@@ -179,6 +191,7 @@ pub fn tick(front: FrontApp, recent: Vec<String>) -> Value {
                 Err(e) => {
                     s.note = Some(e);
                     s.mcp = None;
+                    s.retry_at = now_ms() + RETRY_MS;
                 }
             }
         });

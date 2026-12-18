@@ -5,7 +5,7 @@ APP := build/Halo.app
 CORE := target/release/libfixcore.a
 FRAMEWORKS := -framework Cocoa -framework QuartzCore -framework Speech -framework AVFoundation -framework Carbon
 
-.PHONY: app core install run test clean snapshot
+.PHONY: app core install run test clean snapshot check
 
 app: $(APP)
 
@@ -30,6 +30,10 @@ run: install
 # Offscreen layout check: builds the panel with made-up data in each mode and writes PNGs.
 # Starts no agents, no screen capture, no microphone or speech.
 SHOTS ?= $(HOME)/Agent-dock/fix-this-shots
+# Sends ⌘A ⌘C ⌘X ⌘V ⌘Z ⇧⌘Z to the real panel off screen and checks the composer (keeps your clipboard).
+check: app
+	build/Halo.app/Contents/MacOS/Halo --check-edit
+
 snapshot: app
 	mkdir -p "$(SHOTS)"
 	"$(APP)/Contents/MacOS/Halo" --snapshot "$(SHOTS)"

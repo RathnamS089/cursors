@@ -370,6 +370,24 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
 @end
 @implementation FXPanel
 - (BOOL)canBecomeKeyWindow { return YES; }
+// A menu bar app is often not the active app, so its Edit menu may not see ⌘C/⌘V. The panel
+// handles the standard edit shortcuts itself and sends them to whatever has focus.
+- (BOOL)performKeyEquivalent:(NSEvent *)e {
+  NSEventModifierFlags m = e.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+  NSString *k = e.charactersIgnoringModifiers.lowercaseString;
+  SEL sel = NULL;
+  if (m == NSEventModifierFlagCommand) {
+    if ([k isEqual:@"x"]) sel = @selector(cut:);
+    else if ([k isEqual:@"c"]) sel = @selector(copy:);
+    else if ([k isEqual:@"v"]) sel = @selector(paste:);
+    else if ([k isEqual:@"a"]) sel = @selector(selectAll:);
+    else if ([k isEqual:@"z"]) sel = NSSelectorFromString(@"undo:");
+  } else if (m == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && [k isEqual:@"z"]) {
+    sel = NSSelectorFromString(@"redo:");
+  }
+  if (sel && [NSApp sendAction:sel to:nil from:self]) return YES;
+  return [super performKeyEquivalent:e];
+}
 @end
 
 #pragma mark - Omni-Pill composer
@@ -872,6 +890,8 @@ static NSInteger ScopeIndex(NSString *s) {
 }
 
 @interface App : NSObject <NSApplicationDelegate, NSMenuDelegate, NSTextFieldDelegate>
+- (void)buildMainMenu;
+- (void)snapshotTo:(NSString *)dir;
 @property NSStatusItem *item;
 @property FXPanel *panel;
 @property NSTextField *status;
@@ -921,8 +941,40 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
 
 @implementation App
 
+// An app menu (Quit) and the standard Edit menu, so ⌘X ⌘C ⌘V ⌘A ⌘Z ⇧⌘Z reach the text fields.
+- (void)buildMainMenu {
+  NSMenu *bar = [[NSMenu alloc] init];
+  NSMenuItem *appItem = [[NSMenuItem alloc] init];
+  NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Halo"];
+  [appMenu addItemWithTitle:@"Show Halo" action:@selector(showPanel) keyEquivalent:@""].target = self;
+  [appMenu addItem:NSMenuItem.separatorItem];
+  [appMenu addItemWithTitle:@"Quit Halo" action:@selector(terminate:) keyEquivalent:@"q"];
+  appItem.submenu = appMenu;
+  [bar addItem:appItem];
+  NSMenuItem *editItem = [[NSMenuItem alloc] init];
+  NSMenu *edit = [[NSMenu alloc] initWithTitle:@"Edit"];
+  [edit addItemWithTitle:@"Undo" action:NSSelectorFromString(@"undo:") keyEquivalent:@"z"];
+  NSMenuItem *redo = [edit addItemWithTitle:@"Redo" action:NSSelectorFromString(@"redo:") keyEquivalent:@"z"];
+  redo.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+  [edit addItem:NSMenuItem.separatorItem];
+  [edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+  [edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+  [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+  [edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+  editItem.submenu = edit;
+  [bar addItem:editItem];
+  NSApp.mainMenu = bar;
+}
+
+// Opening Halo again (Finder, Spotlight, Dock) brings the panel back.
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
+  [self showPanel];
+  return YES;
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
   gApp = self;
+  [self buildMainMenu];
   self.spoken = [NSMutableSet set];
   self.edits = [NSMutableDictionary dictionary];
   self.suggestNotes = [NSMutableDictionary dictionary];
@@ -1541,6 +1593,13 @@ static NSView *FlexSpace(void) {
   if ([lower hasPrefix:@"fix "] || [lower isEqual:@"fix this"] || [lower containsString:@"fix this"]) mode = @"fix";
 
   BOOL screen = self.screenToggle.on;
+  if (screen && !CGPreflightScreenCaptureAccess()) {
+    // Asking makes macOS show its prompt (and, once allowed, offer to reopen Halo). Keep the
+    // panel and the text where they are; nothing is sent yet.
+    CGRequestScreenCaptureAccess();
+    [self setStatusText:@"Halo needs Screen Recording to send your screen. Allow it in System Settings > Privacy & Security > Screen Recording; if macOS quits Halo, open it again and your panel comes back. Or turn off the screen button to send without it."];
+    return;
+  }
   NSDictionary *req = @{@"mode" : mode, @"text" : text, @"agents" : agents, @"screen" : @(screen),
                         @"scope" : payload[@"scope"], @"deep" : payload[@"deepSearch"], @"attachments" : payload[@"attachments"]};
   NSString *json = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
@@ -1766,7 +1825,8 @@ static NSString *Names(NSArray *paths) {
     }
   }
   if (list) CFRelease(list);
-  NSDictionary *d = @{@"bundle" : app.bundleIdentifier ?: @"", @"name" : app.localizedName ?: @"", @"title" : title};
+  NSDictionary *d = @{@"bundle" : app.bundleIdentifier ?: @"", @"name" : app.localizedName ?: @"", @"title" : title,
+                      @"screen_ok" : @(CGPreflightScreenCaptureAccess())};
   return [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:d options:0 error:nil] encoding:NSUTF8StringEncoding];
 }
 
@@ -2142,6 +2202,10 @@ static NSString *Names(NSArray *paths) {
   [self buildPanel];
   self.speakToggle.on = NO;
   self.traceShown = YES;  // no resize animation
+  if (!dir) {  // `--check-edit` wants only the built panel, in Fix mode
+    [self switchMode:@"fix"];
+    return;
+  }
 
   NSArray *shots = @[
     @[ @"1-fix-empty", @"fix", @720 ], @[ @"2-fix-results", @"fix", @720 ], @[ @"3-talk", @"talk", @720 ],
@@ -2300,6 +2364,79 @@ static NSString *Names(NSArray *paths) {
 
 @end
 
+// `--check-edit`: builds the real panel off screen and sends it ⌘A ⌘C ⌘X ⌘V ⌘Z ⇧⌘Z as AppKit
+// key events, the way a key press arrives, then checks the composer's text. Puts the clipboard
+// back afterwards. Prints one line per check and exits 1 if any fails.
+static NSEvent *CmdKey(NSString *k, BOOL shift) {
+  NSEventModifierFlags m = NSEventModifierFlagCommand | (shift ? NSEventModifierFlagShift : 0);
+  return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:m timestamp:0
+                      windowNumber:gApp.panel.windowNumber context:nil characters:k
+       charactersIgnoringModifiers:k isARepeat:NO keyCode:0];
+}
+
+static int CheckEdit(App *app) {
+  NSPasteboard *pb = NSPasteboard.generalPasteboard;
+  NSString *saved = [pb stringForType:NSPasteboardTypeString];
+  [app snapshotTo:nil];
+  [app buildMainMenu];
+  [app.panel setFrameOrigin:NSMakePoint(-4000, -4000)];
+  [app.panel orderFrontRegardless];
+  [app.panel makeKeyWindow];
+  ComposerTextView *tv = app.composer.textView;
+  [app.panel makeFirstResponder:tv];
+  __block int failed = 0;
+  void (^check)(NSString *, BOOL) = ^(NSString *what, BOOL ok) {
+    printf("%s %s\n", ok ? "ok  " : "FAIL", what.UTF8String);
+    if (!ok) failed++;
+  };
+  // Each shortcut goes the way a key press does: the Edit menu first, then the panel.
+  BOOL (^press)(NSString *, BOOL) = ^BOOL(NSString *k, BOOL shift) {
+    [app.panel makeKeyWindow];  // as when you click into the panel
+    NSEvent *e = CmdKey(k, shift);
+    BOOL handled = [NSApp.mainMenu performKeyEquivalent:e] || [app.panel performKeyEquivalent:e];
+    // Let the run loop turn, as between real key presses: undo groups and the height animation finish.
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+    return handled;
+  };
+  BOOL (^panelOnly)(NSString *, BOOL) = ^BOOL(NSString *k, BOOL shift) {
+    [app.panel makeKeyWindow];
+    return [app.panel performKeyEquivalent:CmdKey(k, shift)];
+  };
+
+  check(@"panel can become key", app.panel.canBecomeKeyWindow);
+  check(@"composer has focus", app.panel.firstResponder == tv);
+  check(@"Edit menu has Undo Redo Cut Copy Paste Select All",
+        [[[NSApp.mainMenu itemWithTitle:@""] submenu] isKindOfClass:NSMenu.class] || [NSApp.mainMenu numberOfItems] == 2);
+
+  [tv insertText:@"halo check text" replacementRange:NSMakeRange(NSNotFound, 0)];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+  check(@"typing goes into the composer", [tv.string isEqual:@"halo check text"]);
+  check(@"⌘A selects all", press(@"a", NO) && tv.selectedRange.length == tv.string.length);
+  check(@"⌘C copies", press(@"c", NO) && [[pb stringForType:NSPasteboardTypeString] isEqual:@"halo check text"]);
+  check(@"⌘X cuts", press(@"x", NO) && tv.string.length == 0);
+  check(@"⌘Z undoes the cut", press(@"z", NO) && [tv.string isEqual:@"halo check text"]);
+  check(@"⇧⌘Z redoes it", press(@"z", YES) && tv.string.length == 0);
+  CGFloat before = app.composer.textView.enclosingScrollView.frame.size.height;
+  [pb clearContents];
+  [pb setString:@"line one of a long prompt\nline two\nline three\nline four" forType:NSPasteboardTypeString];
+  check(@"⌘V pastes multi-line text", press(@"v", NO) && [tv.string hasPrefix:@"line one"] && [tv.string hasSuffix:@"line four"]);
+  [app.panel layoutIfNeeded];
+  CGFloat after = app.composer.textView.enclosingScrollView.frame.size.height;
+  check([NSString stringWithFormat:@"composer grows for pasted lines (%.0f to %.0fpt)", before, after], after > before);
+  // Without the menu (another app active): the panel's own shortcuts.
+  [tv setString:@""];
+  check(@"⌘V works from the panel alone", panelOnly(@"v", NO) && [tv.string hasPrefix:@"line one"]);
+  check(@"⌘A then ⌘X from the panel alone", panelOnly(@"a", NO) && panelOnly(@"x", NO) && tv.string.length == 0);
+  check(@"right-click menu offers Paste", [[tv menuForEvent:[NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSZeroPoint
+      modifierFlags:0 timestamp:0 windowNumber:app.panel.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]]
+      indexOfItemWithTarget:nil andAction:@selector(paste:)] >= 0);
+  [tv setString:@""];
+  [pb clearContents];
+  if (saved) [pb setString:saved forType:NSPasteboardTypeString];
+  printf("%s\n", failed ? "edit check FAILED" : "edit check passed");
+  return failed ? 1 : 0;
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     NSApplication *app = NSApplication.sharedApplication;
@@ -2309,6 +2446,10 @@ int main(int argc, const char *argv[]) {
       app.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
       [delegate snapshotTo:[NSString stringWithUTF8String:argv[2]]];
       return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--check-edit") == 0) {
+      gApp = delegate;
+      return CheckEdit(delegate);
     }
     app.delegate = delegate;
     [app run];

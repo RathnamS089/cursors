@@ -120,6 +120,9 @@ pub extern "C" fn fx_watch_screen(front: *const c_char) -> *mut c_char {
     let v: Value = serde_json::from_str(&arg(front)).unwrap_or(Value::Null);
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
     let f = help::FrontApp { bundle: s("bundle"), name: s("name"), title: s("title") };
+    if v["screen_ok"].as_bool() == Some(false) {
+        return ret(help::no_permission());
+    }
     ret(help::tick(f, watch::recent(util::now_ms())))
 }
 
