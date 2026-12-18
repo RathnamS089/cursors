@@ -28,6 +28,33 @@ pub fn colors(agent: &str) -> Vec<&'static str> {
     }
 }
 
+/// The color of the model family an agent runs: OpenAI green for GPT/o-series/Codex models,
+/// Claude orange, Google's four for Gemini, purple for open-weight models. None when unknown.
+pub fn model_colors(model: &str) -> Vec<&'static str> {
+    let m = model.to_lowercase();
+    let starts = |p: &[&str]| p.iter().any(|x| m.starts_with(x));
+    if starts(&["gpt", "o1", "o3", "o4", "o5", "codex", "chatgpt"]) {
+        vec!["#10A37F"]
+    } else if m.contains("claude") || starts(&["opus", "sonnet", "haiku", "fable"]) {
+        colors("claude")
+    } else if m.contains("gemini") || m.contains("gemma") {
+        colors("gemini")
+    } else if ["llama", "qwen", "mistral", "deepseek", "oss", "phi", "kimi", "glm"].iter().any(|x| m.contains(x)) {
+        vec!["#8E6CEF"]
+    } else {
+        vec![]
+    }
+}
+
+/// Codex's pointer is white mixed with its model's color: `["#FFFFFF", <model colors>…]`.
+fn agent_colors(agent: &str, model: Option<&str>) -> Vec<&'static str> {
+    let mut c = colors(agent);
+    if agent == "codex" {
+        c.extend(model.map(model_colors).unwrap_or_default());
+    }
+    c
+}
+
 fn name(agent: &str) -> &'static str {
     match agent {
         "codex" => "Codex",
@@ -101,13 +128,14 @@ pub fn presences(sessions: &[Session], now: u128) -> Value {
                         && st.key.as_deref().map(|k| abs(o.cwd.as_deref(), k) == path).unwrap_or(false)
                 })
             })
-            .map(|o| json!({ "agent": o.agent, "name": name(&o.agent), "colors": colors(&o.agent) }))
+            .map(|o| json!({ "agent": o.agent, "name": name(&o.agent), "colors": agent_colors(&o.agent, o.model.as_deref()) }))
             .collect();
         let folder = s.cwd.as_deref().map(base).unwrap_or_default();
         out.push(json!({
             "agent": s.agent,
             "name": name(&s.agent),
-            "colors": colors(&s.agent),
+            "colors": agent_colors(&s.agent, s.model.as_deref()),
+            "model": if s.agent == "codex" { s.model.clone() } else { None },
             "verb": verb,
             "path": path,
             "file": base(&path),
@@ -122,7 +150,7 @@ pub fn presences(sessions: &[Session], now: u128) -> Value {
 /// Made-up pointers for the offscreen look check; reads no logs.
 pub fn fixture() -> Value {
     json!({ "cursors": [
-        { "agent": "codex", "name": "Codex", "colors": colors("codex"), "verb": "editing", "path": "/work/shop/src/cart.ts",
+        { "agent": "codex", "name": "Codex", "colors": agent_colors("codex", Some("gpt-6.2-astra")), "model": "gpt-6.2-astra", "verb": "editing", "path": "/work/shop/src/cart.ts",
           "file": "cart.ts", "folder": "shop", "live": true, "with": [] },
         { "agent": "claude", "name": "Claude", "colors": colors("claude"), "verb": "editing", "path": "/work/shop/src/api.ts",
           "file": "api.ts", "folder": "shop", "live": true,
@@ -169,6 +197,15 @@ mod tests {
         assert_eq!(c[1]["file"], "b.ts");
         assert_eq!(c[1]["with"].as_array().unwrap().len(), 0);
         assert_eq!(c[1]["colors"][0], "#E8743B");
+    }
+
+    #[test]
+    fn codex_mixes_white_with_its_model() {
+        assert_eq!(agent_colors("codex", Some("gpt-6.2-astra")), vec!["#FFFFFF", "#10A37F"]);
+        assert_eq!(agent_colors("codex", Some("qwen3-coder")), vec!["#FFFFFF", "#8E6CEF"]);
+        assert_eq!(agent_colors("codex", Some("gemini-4-neon")).len(), 5);
+        assert_eq!(agent_colors("codex", None), vec!["#FFFFFF"]);
+        assert_eq!(agent_colors("claude", Some("gpt-6")), vec!["#E8743B"], "only Codex mixes");
     }
 
     #[test]

@@ -68,7 +68,10 @@ static NSBezierPath *ACArrow(void) {
 - (BOOL)isFlipped { return YES; }
 
 + (NSString *)tagText:(NSDictionary *)i {
-  NSString *t = [NSString stringWithFormat:@"%@ · %@ %@", i[@"name"] ?: @"Agent", i[@"verb"] ?: @"on",
+  NSString *who = i[@"name"] ?: @"Agent";
+  NSString *model = [i[@"model"] isKindOfClass:NSString.class] ? i[@"model"] : nil;
+  if (model.length) who = [who stringByAppendingFormat:@" (%@)", model.length > 18 ? [[model substringToIndex:17] stringByAppendingString:@"…"] : model];
+  NSString *t = [NSString stringWithFormat:@"%@ · %@ %@", who, i[@"verb"] ?: @"on",
                                            [i[@"verb"] isEqual:@"running in"] ? (i[@"folder"] ?: i[@"file"]) : i[@"file"]];
   NSMutableArray *with = [NSMutableArray array];
   for (NSDictionary *w in i[@"with"]) if (w[@"name"]) [with addObject:w[@"name"]];
