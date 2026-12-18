@@ -16,9 +16,9 @@ app: $(APP)
 core:
 	$(CARGO) build --release
 
-$(APP): core shell/main.m shell/fixcore.h shell/cursors.h shell/Info.plist
+$(APP): core shell/trio.m shell/fixcore.h shell/cursors.h shell/Info.plist
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
-	clang -O2 -fobjc-arc -Wall -mmacosx-version-min=14.0 shell/main.m $(CORE) $(FRAMEWORKS) -o "$(APP)/Contents/MacOS/Halo"
+	clang -O2 -fobjc-arc -Wall -mmacosx-version-min=14.0 shell/trio.m $(CORE) $(FRAMEWORKS) -o "$(APP)/Contents/MacOS/Halo"
 	cp shell/Info.plist "$(APP)/Contents/Info.plist"
 	[ ! -f shell/AppIcon.icns ] || cp shell/AppIcon.icns "$(APP)/Contents/Resources/"
 	codesign --force --sign "$(if $(SIGN_ID),$(SIGN_ID),-)" "$(APP)"

@@ -14,6 +14,7 @@ pub mod help;
 #[cfg(test)]
 mod realtest;
 pub mod trace;
+pub mod trio;
 pub mod util;
 pub mod watch;
 
@@ -200,4 +201,20 @@ pub extern "C" fn fx_free(s: *mut c_char) {
     if !s.is_null() {
         unsafe { drop(CString::from_raw(s)) };
     }
+}
+
+/// Three cursors: `{ question, options, repo, app, prior? }` → `{ votes, errors, handoff }`.
+/// Runs the three agent CLIs at once; blocks, so call it off the main thread.
+#[no_mangle]
+pub extern "C" fn fx_trio_vote(request: *const c_char) -> *mut c_char {
+    match serde_json::from_str::<trio::Ask>(&arg(request)) {
+        Ok(a) => ret(trio::vote(a)),
+        Err(e) => ret(json!({ "votes": [], "errors": [{ "agent": "", "error": format!("bad request: {e}") }] })),
+    }
+}
+
+/// Write the outcome of a choice into the shared handoff notebook.
+#[no_mangle]
+pub extern "C" fn fx_trio_record(repo: *const c_char, line: *const c_char) {
+    trio::record(&arg(repo), &arg(line));
 }

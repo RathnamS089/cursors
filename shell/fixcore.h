@@ -26,3 +26,5 @@ char *fx_converse_run(unsigned int id);
 void fx_converse_close(unsigned int id);
 char *fx_cursors(int fixture);
 void fx_free(char *s);
+char *fx_trio_vote(const char *request_json);
+void fx_trio_record(const char *repo, const char *line);
