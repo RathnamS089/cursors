@@ -86,7 +86,8 @@ static NSBezierPath *ACArrow(void) {
 }
 
 + (NSDictionary *)tagAttrs:(NSDictionary *)i {
-  BOOL dark = [i[@"agent"] isEqual:@"codex"];  // white pill, dark text
+  // Dark text on a white (Codex-first) pill.
+  BOOL dark = [i[@"dark"] isKindOfClass:NSNumber.class] ? [i[@"dark"] boolValue] : [i[@"agent"] isEqual:@"codex"];
   NSShadow *sh = [[NSShadow alloc] init];
   sh.shadowColor = [NSColor colorWithWhite:0 alpha:dark ? 0 : 0.35];
   sh.shadowBlurRadius = 1.5;

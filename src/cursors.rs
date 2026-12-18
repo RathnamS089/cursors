@@ -224,6 +224,8 @@ pub fn presences(sessions: &[Session], now: u128) -> Value {
             "changed_at": if fresh { changed.map(|m| m as u64) } else { None },
         }));
     }
+    // What the agents wrote into the repo for the IDE: their points, and changes they agree on.
+    out.extend(crate::consensus::pointers(now));
     json!({ "cursors": out })
 }
 

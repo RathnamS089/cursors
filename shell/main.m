@@ -2572,6 +2572,12 @@ static NSString *ConvState(NSDictionary *c) {
     if ([job[@"image"] isKindOfClass:NSString.class])
       [views addObject:Label([NSString stringWithFormat:@"with your screen (via %@)", job[@"screen_source"]], 10, NSFontWeightRegular, 0.5)];
     for (NSDictionary *run in job[@"runs"]) [views addObject:[self runView:run job:job]];
+    // What two or more agents agreed on, applied to your files (consensus.rs).
+    if ([job[@"consensus"] isKindOfClass:NSString.class]) {
+      NSTextField *agreed = Label([@"🤝  " stringByAppendingString:job[@"consensus"]], 11, NSFontWeightMedium, 0.9);
+      agreed.maximumNumberOfLines = 4;
+      [views addObject:agreed];
+    }
     NSView *card = Card(views, kGap);
     [self.results addArrangedSubview:card];
     [card.widthAnchor constraintEqualToAnchor:self.results.widthAnchor].active = YES;

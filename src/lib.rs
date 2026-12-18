@@ -4,6 +4,7 @@
 
 pub mod agents;
 pub mod auto;
+pub mod consensus;
 pub mod converse;
 pub mod cursors;
 pub mod engine;

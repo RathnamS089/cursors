@@ -96,6 +96,8 @@ pub struct Job {
     pub deep: bool,
     pub attachments: Vec<String>,
     pub runs: Vec<Run>,
+    /// Once every agent is done: what two or more agreed on and what was applied (consensus.rs).
+    pub consensus: Option<String>,
 }
 
 /// What the composer's scope and Deep add to an agent's prompt and run.
@@ -298,6 +300,7 @@ pub fn submit(req: Request) -> Value {
             .iter()
             .map(|a| Run { agent: a.clone(), label: label(a).into(), state: "queued".into(), ..Default::default() })
             .collect(),
+        consensus: None,
     };
     if fix {
         trace::begin(&id, job.created);
@@ -322,6 +325,13 @@ pub fn submit(req: Request) -> Value {
                     Ok(()) => detail,
                 };
                 trace::close(&id, &span, if failed { "error" } else { "ok" }, Some(detail));
+                if let Err(err) = &res {
+                    with_run(&id, &agent, |r| {
+                        r.state = "failed".into();
+                        r.error = Some(err.clone());
+                    });
+                }
+                after_fix(&id, &agent, &repo);
                 res
             } else {
                 talk_run(&id, &agent, &repo, &text, image.as_deref(), &gm, &ctx)
@@ -335,6 +345,36 @@ pub fn submit(req: Request) -> Value {
         });
     }
     json!({ "ok": true, "id": id })
+}
+
+/// An agent finished its fix: write its points into the repo for the IDE, and once every
+/// agent is done, apply what two or more of them agree on (consensus.rs).
+fn after_fix(id: &str, agent: &str, repo: &Path) {
+    let Some((job, run)) = find_run(id, agent) else { return };
+    let reviews: Vec<(String, String, String)> = run.reviews.iter().map(|r| (r.by.clone(), r.verdict.clone(), r.notes.clone())).collect();
+    let md = crate::consensus::points_md(agent, &job.text, &run.state, &run.files, &run.stat, &run.reply, &reviews);
+    crate::consensus::write_points(repo, id, agent, &md);
+    // Settle once: the last agent to finish claims it.
+    let todo = {
+        let mut e = engine().lock().unwrap();
+        let Some(j) = e.jobs.iter_mut().find(|j| j.id == id) else { return };
+        let done = j.runs.iter().all(|r| matches!(r.state.as_str(), "ready" | "nochange" | "failed" | "accepted" | "discarded"));
+        if !done || j.consensus.is_some() {
+            return;
+        }
+        j.consensus = Some("Comparing the agents' changes…".into());
+        j.runs
+            .iter()
+            .filter(|r| r.state == "ready")
+            .filter_map(|r| r.worktree.clone().map(|wt| (r.agent.clone(), wt, r.base_commit.clone())))
+            .collect::<Vec<_>>()
+    };
+    let summary = crate::consensus::settle(repo, &todo);
+    let mut e = engine().lock().unwrap();
+    if let Some(j) = e.jobs.iter_mut().find(|j| j.id == id) {
+        j.consensus = Some(summary);
+    }
+    bump(&mut e);
 }
 
 fn screenshot_line(image: Option<&Path>) -> String {
