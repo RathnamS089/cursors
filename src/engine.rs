@@ -3,7 +3,7 @@
 //! diff (one more round on CHANGES), and the person accepts (merge) or discards (delete).
 //! Talk mode: each agent answers read-only in the repo, keeping a short conversation.
 
-use crate::agents::{self, label, reviewer_for, run_agent, Access};
+use crate::agents::{self, label, reviewer_for, run_agent, Access, RunOpts};
 use crate::freefall;
 use crate::git;
 use crate::trace;
@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 const MAX_ROUNDS: u32 = 2;
+/// Deep: one more review round before the fix is handed back.
+const DEEP_ROUNDS: u32 = 3;
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Config {
@@ -61,7 +63,59 @@ pub struct Job {
     pub image: Option<String>,
     pub screen_source: Option<String>,
     pub created: u128,
+    /// Composer options: all-web, academic, code-docs or workspace; Deep; attached files.
+    pub scope: String,
+    pub deep: bool,
+    pub attachments: Vec<String>,
     pub runs: Vec<Run>,
+}
+
+/// What the composer's scope and Deep add to an agent's prompt and run.
+#[derive(Clone, Default)]
+pub struct Context {
+    pub scope: String,
+    pub deep: bool,
+    pub attachments: Vec<String>,
+}
+
+impl Context {
+    fn opts(&self) -> RunOpts {
+        let mut dirs: Vec<String> = Vec::new();
+        let mut images = Vec::new();
+        for a in &self.attachments {
+            let p = Path::new(a);
+            let d = if p.is_dir() { Some(p) } else { p.parent() };
+            if let Some(d) = d.map(|d| d.to_string_lossy().to_string()) {
+                if !dirs.contains(&d) {
+                    dirs.push(d);
+                }
+            }
+            let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
+                images.push(a.clone());
+            }
+        }
+        RunOpts { web: self.scope != "workspace", deep: self.deep, dirs, images }
+    }
+
+    /// Lines for the prompt: where to look, how hard, and the attached files.
+    fn lines(&self) -> Vec<String> {
+        let mut p = Vec::new();
+        let scope = match self.scope.as_str() {
+            "academic" => "Scope: Academic. Where outside knowledge matters, prefer papers, standards and other primary sources, and name them.".to_string(),
+            "code-docs" => "Scope: Code & Docs. Ground what you say in this project's code and the official documentation of the languages, libraries and tools it uses.".to_string(),
+            "workspace" => "Scope: Workspace. Use only this project's files in the current directory and the attached files; do not search the web.".to_string(),
+            _ => "Scope: All Web. You may search the web if your tools allow it.".to_string(),
+        };
+        p.push(scope);
+        if self.deep {
+            p.push("Deep: take your time. Read every relevant file and trace the cause fully before you answer or change anything, and check your work.".into());
+        }
+        if !self.attachments.is_empty() {
+            p.push(format!("The person attached these files; read them:\n{}", self.attachments.iter().map(|a| format!("- {a}")).collect::<Vec<_>>().join("\n")));
+        }
+        p
+    }
 }
 
 #[derive(Default)]
@@ -145,13 +199,20 @@ pub fn set_repo(path: &str) -> Value {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct Request {
     pub mode: String,
     pub text: String,
     pub agents: Vec<String>,
     #[serde(default)]
     pub screen: bool,
+    /// From the composer: all-web (default), academic, code-docs, workspace.
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub deep: bool,
+    #[serde(default)]
+    pub attachments: Vec<String>,
 }
 
 /// Start a job. Blocks only for the screenshot; the agents run on their own threads.
@@ -187,6 +248,12 @@ pub fn submit(req: Request) -> Value {
         (None, None)
     };
     let fix = req.mode != "talk";
+    let scope = match req.scope.as_str() {
+        "academic" | "code-docs" | "workspace" => req.scope.clone(),
+        _ => "all-web".to_string(),
+    };
+    let attachments: Vec<String> = req.attachments.into_iter().filter(|a| Path::new(a).exists()).collect();
+    let ctx = Context { scope: scope.clone(), deep: req.deep, attachments: attachments.clone() };
     let job = Job {
         id: id.clone(),
         mode: if fix { "fix".into() } else { "talk".into() },
@@ -196,6 +263,9 @@ pub fn submit(req: Request) -> Value {
         image: image.as_ref().map(|p| p.to_string_lossy().to_string()),
         screen_source: source,
         created: now_ms(),
+        scope,
+        deep: req.deep,
+        attachments,
         runs: agents
             .iter()
             .map(|a| Run { agent: a.clone(), label: label(a).into(), state: "queued".into(), ..Default::default() })
@@ -211,11 +281,11 @@ pub fn submit(req: Request) -> Value {
         bump(&mut e);
     }
     for agent in agents {
-        let (id, repo, base, text, image, gm) = (id.clone(), repo.clone(), base.clone(), text.clone(), image.clone(), gemini_model.clone());
+        let (id, repo, base, text, image, gm, ctx) = (id.clone(), repo.clone(), base.clone(), text.clone(), image.clone(), gemini_model.clone(), ctx.clone());
         thread::spawn(move || {
             let res = if fix {
                 let span = trace::open(&id, None, &format!("agent.{agent}"), "agent", None);
-                let res = fix_run(&id, &agent, &repo, &base, &text, image.as_deref(), &gm, &span);
+                let res = fix_run(&id, &agent, &repo, &base, &text, image.as_deref(), &gm, &span, &ctx);
                 let (state, detail) = find_run(&id, &agent).map(|(_, r)| (r.state, r.detail)).unwrap_or_default();
                 let failed = res.is_err() || state == "failed";
                 let detail = match &res {
@@ -226,7 +296,7 @@ pub fn submit(req: Request) -> Value {
                 trace::close(&id, &span, if failed { "error" } else { "ok" }, Some(detail));
                 res
             } else {
-                talk_run(&id, &agent, &repo, &text, image.as_deref(), &gm)
+                talk_run(&id, &agent, &repo, &text, image.as_deref(), &gm, &ctx)
             };
             if let Err(err) = res {
                 with_run(&id, &agent, |r| {
@@ -249,7 +319,7 @@ fn screenshot_line(image: Option<&Path>) -> String {
     }
 }
 
-fn fix_prompt(agent: &str, text: &str, image: Option<&Path>, feedback: Option<&Review>) -> String {
+fn fix_prompt(agent: &str, text: &str, image: Option<&Path>, feedback: Option<&Review>, ctx: &Context) -> String {
     let mut p = vec![format!(
         "You are {}, fixing a bug the person pointed at on their screen. Work only inside the current directory, a git worktree of their project.",
         label(agent)
@@ -259,6 +329,7 @@ fn fix_prompt(agent: &str, text: &str, image: Option<&Path>, feedback: Option<&R
     if !s.is_empty() {
         p.push(s);
     }
+    p.extend(ctx.lines());
     if let Some(r) = feedback {
         p.push(format!(
             "Your first fix is already committed here. {} reviewed it and asked for changes:\n{}\nAddress that feedback.",
@@ -270,7 +341,9 @@ fn fix_prompt(agent: &str, text: &str, image: Option<&Path>, feedback: Option<&R
     p.join("\n\n")
 }
 
-fn fix_run(id: &str, agent: &str, repo: &Path, base: &str, text: &str, image: Option<&Path>, gm: &str, span: &str) -> Result<(), String> {
+fn fix_run(id: &str, agent: &str, repo: &Path, base: &str, text: &str, image: Option<&Path>, gm: &str, span: &str, ctx: &Context) -> Result<(), String> {
+    let max_rounds = if ctx.deep { DEEP_ROUNDS } else { MAX_ROUNDS };
+    let opts = ctx.opts();
     let wt = git::worktree_path(repo, id, agent);
     let branch = git::branch_name(id, agent);
     let base_commit = git::git(repo, &["rev-parse", base])?;
@@ -285,13 +358,13 @@ fn fix_run(id: &str, agent: &str, repo: &Path, base: &str, text: &str, image: Op
     });
     let title = format!("Fix This: {}", text.lines().next().unwrap_or("").chars().take(60).collect::<String>());
     let mut feedback: Option<Review> = None;
-    for round in 1..=MAX_ROUNDS {
+    for round in 1..=max_rounds {
         with_run(id, agent, |r| {
             r.state = "working".into();
             r.detail = if round == 1 { "Fixing".into() } else { "Addressing review".into() };
         });
         let turn = trace::open_at(id, Some(span), &format!("{agent}.exec"), "model", Some(if round == 1 { "fix".into() } else { "address review".into() }), crate::util::now_ms(), round);
-        let out = run_agent(agent, Access::Edit, &wt, &fix_prompt(agent, text, image, feedback.as_ref()), image, gm, &format!("{id}-{agent}-fix{round}"), Some((id, &turn)));
+        let out = run_agent(agent, Access::Edit, &wt, &fix_prompt(agent, text, image, feedback.as_ref(), ctx), image, gm, &format!("{id}-{agent}-fix{round}"), Some((id, &turn)), &opts);
         trace::close(id, &turn, if out.code == 0 && !out.timed_out { "ok" } else { "error" }, if out.code != 0 { Some(format!("exit {}", out.code)) } else { None });
         let cs = trace::open(id, Some(span), "git commit", "io", None);
         let committed = git::commit_all(&wt, label(agent), agent, &title);
@@ -337,10 +410,10 @@ fn fix_run(id: &str, agent: &str, repo: &Path, base: &str, text: &str, image: Op
             r.detail = format!("{} is reviewing", label(&reviewer));
         });
         let rs = trace::open_at(id, Some(span), &format!("review {agent} ← {reviewer}"), "agent", None, crate::util::now_ms(), round);
-        let review = review_run(id, agent, &reviewer, &wt, &base_commit, text, &reply, round, gm, &rs);
+        let review = review_run(id, agent, &reviewer, &wt, &base_commit, text, &reply, round, gm, &rs, &opts);
         trace::close(id, &rs, if review.verdict == "UNKNOWN" { "error" } else { "ok" }, Some(review.verdict.clone()));
         with_run(id, agent, |r| r.reviews.push(review.clone()));
-        if review.verdict == "CHANGES" && round < MAX_ROUNDS {
+        if review.verdict == "CHANGES" && round < max_rounds {
             feedback = Some(review);
             continue;
         }
@@ -357,7 +430,7 @@ fn fix_run(id: &str, agent: &str, repo: &Path, base: &str, text: &str, image: Op
     Ok(())
 }
 
-fn review_run(id: &str, author: &str, reviewer: &str, wt: &Path, base_commit: &str, text: &str, summary: &str, round: u32, gm: &str, span: &str) -> Review {
+fn review_run(id: &str, author: &str, reviewer: &str, wt: &Path, base_commit: &str, text: &str, summary: &str, round: u32, gm: &str, span: &str, opts: &RunOpts) -> Review {
     let mut d = git::diff(wt, base_commit);
     if d.len() > 60_000 {
         d.truncate(60_000);
@@ -369,7 +442,7 @@ fn review_run(id: &str, author: &str, reviewer: &str, wt: &Path, base_commit: &s
         label(author),
         label(author)
     );
-    let out = run_agent(reviewer, Access::Read, wt, &prompt, None, gm, &format!("{id}-{author}-review{round}-{reviewer}"), Some((id, span)));
+    let out = run_agent(reviewer, Access::Read, wt, &prompt, None, gm, &format!("{id}-{author}-review{round}-{reviewer}"), Some((id, span)), opts);
     git::reset_clean(wt);
     let text = out.text.trim().to_string();
     let verdict_line = text
@@ -390,7 +463,7 @@ fn review_run(id: &str, author: &str, reviewer: &str, wt: &Path, base_commit: &s
     Review { by: reviewer.into(), verdict: verdict.into(), notes: tail(&text, 2000), round }
 }
 
-fn talk_run(id: &str, agent: &str, repo: &Path, text: &str, image: Option<&Path>, gm: &str) -> Result<(), String> {
+fn talk_run(id: &str, agent: &str, repo: &Path, text: &str, image: Option<&Path>, gm: &str, ctx: &Context) -> Result<(), String> {
     with_run(id, agent, |r| {
         r.state = "working".into();
         r.detail = "Thinking".into();
@@ -405,13 +478,17 @@ fn talk_run(id: &str, agent: &str, repo: &Path, text: &str, image: Option<&Path>
     if !s.is_empty() {
         p.push(s);
     }
+    p.extend(ctx.lines());
     if !history.is_empty() {
         let h: Vec<String> = history.iter().rev().take(8).rev().map(|(w, t)| format!("{w}: {t}")).collect();
         p.push(format!("The conversation so far:\n{}", h.join("\n")));
     }
     p.push(format!("The person says: \"{text}\""));
-    p.push("Answer in plain spoken sentences, at most 5, with no markdown, lists or code unless they ask for code. Your answer is read aloud.".into());
-    let out = run_agent(agent, Access::Read, repo, &p.join("\n\n"), image, gm, &format!("{id}-{agent}-talk"), None);
+    p.push(format!(
+        "Answer in plain spoken sentences, at most {}, with no markdown, lists or code unless they ask for code. Your answer is read aloud.",
+        if ctx.deep { 10 } else { 5 }
+    ));
+    let out = run_agent(agent, Access::Read, repo, &p.join("\n\n"), image, gm, &format!("{id}-{agent}-talk"), None, &ctx.opts());
     let answer = tail(&out.text, 3000);
     {
         let mut e = engine().lock().unwrap();

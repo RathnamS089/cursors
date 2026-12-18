@@ -53,6 +53,17 @@ pub enum Access {
     Read,
 }
 
+/// Composer options for one run: web tools for the web scopes, higher effort for Deep,
+/// and extra folders (attachments) the agent may read.
+#[derive(Clone, Default)]
+pub struct RunOpts {
+    pub web: bool,
+    pub deep: bool,
+    pub dirs: Vec<String>,
+    /// Attached images, given to Codex with -i (the others read them from `dirs`).
+    pub images: Vec<String>,
+}
+
 /// "ready", "signin" or "missing".
 pub fn sign_in_state(agent: &str) -> &'static str {
     let mut which = Command::new("/usr/bin/which");
@@ -89,30 +100,59 @@ pub fn login_command(agent: &str) -> &'static str {
 /// Run one agent headlessly in `cwd` with `prompt`. A screenshot goes in as an image (Codex)
 /// or as a readable folder (Claude, Gemini), and the prompt names its path.
 /// Every CLI prints JSON events; with `trace` = (job, span) they become child spans of that span.
-pub fn run_agent(agent: &str, access: Access, cwd: &Path, prompt: &str, image: Option<&Path>, gemini_model: &str, log_name: &str, trace: Option<(&str, &str)>) -> Output {
+pub fn run_agent(agent: &str, access: Access, cwd: &Path, prompt: &str, image: Option<&Path>, gemini_model: &str, log_name: &str, trace: Option<(&str, &str)>, opts: &RunOpts) -> Output {
+    // Deep on Gemini: the high-effort variant of the same model family.
+    let deep_model;
+    let gemini_model = if opts.deep && gemini_model.starts_with("gemini-4-neon-") {
+        deep_model = "gemini-4-neon-high".to_string();
+        deep_model.as_str()
+    } else {
+        gemini_model
+    };
+    let mut dirs: Vec<String> = image.and_then(|i| i.parent()).map(|p| p.to_string_lossy().to_string()).into_iter().collect();
+    for d in &opts.dirs {
+        if !dirs.contains(d) {
+            dirs.push(d.clone());
+        }
+    }
     let log = sub_dir("runs").join(format!("{log_name}.log"));
     let reply_file = sub_dir("runs").join(format!("{log_name}.reply"));
-    let screens = image.and_then(|i| i.parent()).map(|p| p.to_string_lossy().to_string());
     let mut c = Command::new(cli(agent));
     c.current_dir(cwd);
     agent_env(&mut c);
     match agent {
         "claude" => {
             c.args(["-p", prompt, "--output-format", "stream-json", "--verbose"]);
-            if access == Access::Edit {
-                c.args(["--permission-mode", "acceptEdits", "--allowedTools", "Read", "Edit", "Write", "Glob", "Grep",
-                        "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(npm test:*)", "Bash(npm run:*)"]);
+            let mut allowed: Vec<&str> = if access == Access::Edit {
+                c.args(["--permission-mode", "acceptEdits"]);
+                vec!["Read", "Edit", "Write", "Glob", "Grep", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(npm test:*)", "Bash(npm run:*)"]
             } else {
-                c.args(["--allowedTools", "Read", "Glob", "Grep", "--disallowedTools", "Edit", "Write", "Bash"]);
+                vec!["Read", "Glob", "Grep"]
+            };
+            if opts.web {
+                allowed.extend(["WebSearch", "WebFetch"]);
             }
-            if let Some(s) = &screens {
-                c.args(["--add-dir", s]);
+            c.arg("--allowedTools").args(&allowed);
+            if access == Access::Read {
+                c.args(["--disallowedTools", "Edit", "Write", "Bash"]);
+            }
+            if opts.deep {
+                c.args(["--effort", "high"]);
+            }
+            for d in &dirs {
+                c.args(["--add-dir", d]);
             }
         }
         "codex" => {
             c.args(["exec", "--json", "--skip-git-repo-check", "-s", if access == Access::Edit { "workspace-write" } else { "read-only" }]);
             c.arg("-C").arg(cwd);
+            if opts.deep {
+                c.args(["-c", "model_reasoning_effort=\"high\""]);
+            }
             if let Some(i) = image {
+                c.arg("-i").arg(i);
+            }
+            for i in &opts.images {
                 c.arg("-i").arg(i);
             }
             c.arg("-o").arg(&reply_file).arg(prompt);
@@ -120,8 +160,8 @@ pub fn run_agent(agent: &str, access: Access, cwd: &Path, prompt: &str, image: O
         _ => {
             c.args(["-p", prompt, "--output-format", "stream-json", "--model", gemini_model, "--mode", if access == Access::Edit { "accept-edits" } else { "plan" }]);
             c.args(["--settings", r#"{"permissions":{"allow":["command(git status)","command(git diff)","command(ls)","command(cat)","command(grep)"]}}"#]);
-            if let Some(s) = &screens {
-                c.args(["--add-dir", s]);
+            for d in &dirs {
+                c.args(["--add-dir", d]);
             }
         }
     }

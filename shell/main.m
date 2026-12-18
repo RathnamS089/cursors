@@ -316,16 +316,507 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
 - (BOOL)canBecomeKeyWindow { return YES; }
 @end
 
+#pragma mark - Omni-Pill composer
+
+// The prompt composer, docked at the bottom of the panel: one rounded card over the gradient
+// (attachments row when there are files, an auto-growing text view, and one bottom rail that
+// carries every panel setting), with suggestion pills above it. Semantic system colors,
+// resolved for the view's own appearance, so it reads in light and dark. 8pt grid; every rail
+// item is 28pt tall and centred on one line.
+
+static const CGFloat kRail = 28;
+
+static NSImage *Symbol(NSString *name, CGFloat size, NSFontWeight w, NSString *desc) {
+  NSImage *i = [NSImage imageWithSystemSymbolName:name accessibilityDescription:desc];
+  return [i imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:size weight:w]];
+}
+
+// "label ⌄" for a menu pill, truncated in the middle so the chevron always shows.
+static NSAttributedString *PillTitle(NSString *label, BOOL chevron) {
+  NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
+  p.lineBreakMode = NSLineBreakByTruncatingMiddle;
+  NSDictionary *at = @{NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightMedium],
+                       NSForegroundColorAttributeName : NSColor.labelColor, NSParagraphStyleAttributeName : p};
+  NSMutableAttributedString *t = [[NSMutableAttributedString alloc] initWithString:label attributes:at];
+  if (chevron) {
+    [t appendAttributedString:[[NSAttributedString alloc] initWithString:@" " attributes:at]];
+    NSTextAttachment *a = [[NSTextAttachment alloc] init];
+    NSImage *ci = [Symbol(@"chevron.down", 8, NSFontWeightSemibold, nil)
+        imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[ NSColor.secondaryLabelColor ]]];
+    a.image = ci;
+    a.bounds = NSMakeRect(0, 1, ci.size.width, ci.size.height);
+    NSMutableAttributedString *c = [[NSAttributedString attributedStringWithAttachment:a] mutableCopy];
+    [c addAttribute:NSParagraphStyleAttributeName value:p range:NSMakeRange(0, c.length)];
+    [t appendAttributedString:c];
+  }
+  return t;
+}
+
+// Text view with a placeholder, focus callbacks (the card draws the focus ring) and the
+// modifiers of the key being handled (Shift-Return).
+@interface ComposerTextView : NSTextView
+@property(copy) NSString *placeholder;
+@property(copy) void (^onFocus)(BOOL focused);
+@property NSEventModifierFlags keyModifiers;
+@end
+@implementation ComposerTextView
+- (BOOL)becomeFirstResponder {
+  BOOL ok = [super becomeFirstResponder];
+  if (ok && self.onFocus) self.onFocus(YES);
+  return ok;
+}
+- (BOOL)resignFirstResponder {
+  BOOL ok = [super resignFirstResponder];
+  if (ok && self.onFocus) self.onFocus(NO);
+  return ok;
+}
+- (void)keyDown:(NSEvent *)e {
+  self.keyModifiers = e.modifierFlags;
+  [super keyDown:e];
+  self.keyModifiers = 0;
+}
+- (void)drawRect:(NSRect)r {
+  [super drawRect:r];
+  if (self.string.length == 0 && !self.hasMarkedText && self.placeholder.length) {
+    NSPoint o = self.textContainerOrigin;
+    [self.placeholder drawAtPoint:NSMakePoint(o.x + self.textContainer.lineFragmentPadding, o.y)
+                   withAttributes:@{NSFontAttributeName : self.font, NSForegroundColorAttributeName : NSColor.placeholderTextColor}];
+  }
+}
+@end
+
+// The card: 16pt corners, 1pt separator border, accent border and soft accent glow when focused.
+@interface ComposerCard : NSView
+@property(nonatomic) BOOL focused;
+@end
+@implementation ComposerCard
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)setFocused:(BOOL)f { _focused = f; self.needsDisplay = YES; }
+- (void)updateLayer {
+  CALayer *l = self.layer;
+  l.cornerRadius = 16;
+  l.backgroundColor = [NSColor.windowBackgroundColor colorWithAlphaComponent:0.94].CGColor;
+  l.borderWidth = 1;
+  NSColor *accent = NSColor.controlAccentColor;
+  l.borderColor = (self.focused ? [accent colorWithAlphaComponent:0.8] : NSColor.separatorColor).CGColor;
+  l.shadowColor = accent.CGColor;
+  l.shadowOffset = CGSizeZero;
+  l.shadowRadius = 5;
+  l.shadowOpacity = self.focused ? 0.55 : 0;
+  l.masksToBounds = NO;
+}
+@end
+
+// A borderless button drawn as a rounded-full pill (or a circle when icon-only) on a layer.
+// `on` makes it a toggle: accent tint and fill, exposed as a checkbox (or radio) with its state.
+@interface PillButton : NSButton
+@property(nonatomic) NSColor *fill, *stroke;
+@property CGFloat padX, height, maxWidth;
+@property(nonatomic) BOOL on;
+@property(nonatomic) BOOL toggle;           // a checkbox-style toggle
+@property(nonatomic) BOOL radio;            // one of a set (the Fix / Talk pill)
+@end
+@implementation PillButton
++ (instancetype)pill:(NSString *)title symbol:(NSString *)sym target:(id)t action:(SEL)a {
+  PillButton *b = [self buttonWithTitle:title ?: @"" target:t action:a];
+  b.bordered = NO;
+  b.wantsLayer = YES;
+  b.padX = 10;
+  b.height = kRail;
+  b.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+  b.contentTintColor = NSColor.secondaryLabelColor;
+  if (sym) {
+    b.image = Symbol(sym, 12, NSFontWeightMedium, nil);
+    b.imagePosition = title.length ? NSImageLeading : NSImageOnly;
+    b.imageHugsTitle = YES;
+  }
+  b.translatesAutoresizingMaskIntoConstraints = NO;
+  [b setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
+  return b;
+}
+- (void)setFill:(NSColor *)f { _fill = f; [self applyColors]; }
+- (void)setStroke:(NSColor *)s { _stroke = s; [self applyColors]; }
+- (void)setOn:(BOOL)on {
+  _on = on;
+  if (self.toggle) {
+    self.contentTintColor = on ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
+    self.fill = on ? [NSColor.controlAccentColor colorWithAlphaComponent:0.16] : nil;
+  } else if (self.radio) {
+    self.contentTintColor = on ? NSColor.whiteColor : NSColor.secondaryLabelColor;
+    self.fill = on ? NSColor.controlAccentColor : nil;
+  }
+  NSAccessibilityPostNotification(self, NSAccessibilityValueChangedNotification);
+}
+- (void)applyColors {
+  [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+    self.layer.backgroundColor = self.fill.CGColor;
+    self.layer.borderColor = self.stroke.CGColor;
+    self.layer.borderWidth = self.stroke ? 1 : 0;
+  }];
+}
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self applyColors]; }
+- (void)layout {
+  [super layout];
+  self.layer.cornerRadius = self.bounds.size.height / 2;
+  [self applyColors];
+}
+- (NSSize)intrinsicContentSize {
+  if (self.imagePosition == NSImageOnly) return NSMakeSize(self.height, self.height);
+  NSSize s = [super intrinsicContentSize];
+  CGFloat w = ceil(s.width) + self.padX * 2;
+  return NSMakeSize(self.maxWidth > 0 ? MIN(w, self.maxWidth) : w, self.height);
+}
+- (NSRect)focusRingMaskBounds { return self.bounds; }
+- (void)drawFocusRingMask {
+  CGFloat r = self.bounds.size.height / 2;
+  [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:r yRadius:r] fill];
+}
+- (NSAccessibilityRole)accessibilityRole {
+  if (self.toggle) return NSAccessibilityCheckBoxRole;
+  if (self.radio) return NSAccessibilityRadioButtonRole;
+  return [super accessibilityRole];
+}
+- (id)accessibilityValue { return (self.toggle || self.radio) ? @(self.on) : [super accessibilityValue]; }
+@end
+
+@interface Composer : NSStackView <NSTextViewDelegate>
+@property(copy) void (^onSubmit)(void);
+@property(copy) void (^onMic)(void);
+@property(copy) void (^onSuggestion)(NSString *mode);
+@property(readonly) ComposerTextView *textView;
+@property(nonatomic) BOOL listening, busy;
+@property(copy) NSString *scope;  // all-web, academic, code-docs, workspace
+@property BOOL deep;
+@property(nonatomic) NSMutableArray<NSString *> *attachments;
+@property ComposerCard *card;
+@property NSStackView *attachRow, *rail;
+@property NSScrollView *textScroll;
+@property NSLayoutConstraint *textHeight;
+@property PillButton *attachButton, *micButton, *submitButton;
+@property(copy) NSString *text;
+- (void)setLeading:(NSArray<NSView *> *)leading trailing:(NSArray<NSView *> *)trailing;
+- (NSDictionary *)payload;
+- (void)clear;
+- (void)focus;
+@end
+
+@implementation Composer
+@synthesize textView = _textView;
+
+- (instancetype)init {
+  if ((self = [super initWithFrame:NSZeroRect])) {
+    self.orientation = NSUserInterfaceLayoutOrientationVertical;
+    self.alignment = NSLayoutAttributeCenterX;
+    self.spacing = 8;
+    self.attachments = [NSMutableArray array];
+    _scope = @"all-web";
+    [self build];
+  }
+  return self;
+}
+
+- (void)build {
+  // Attachments: removable chips, only when there are files.
+  self.attachRow = [[NSStackView alloc] init];
+  self.attachRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+  self.attachRow.spacing = 8;
+  self.attachRow.hidden = YES;
+  [self.attachRow setClippingResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+  // Prompt: grows from 2 lines to 160pt, then scrolls.
+  ComposerTextView *tv = [[ComposerTextView alloc] initWithFrame:NSMakeRect(0, 0, 380, 44)];
+  _textView = tv;
+  tv.placeholder = @"Ask anything...";
+  tv.font = [NSFont systemFontOfSize:14];
+  tv.textColor = NSColor.labelColor;
+  tv.drawsBackground = NO;
+  tv.richText = NO;
+  tv.importsGraphics = NO;
+  tv.allowsUndo = YES;
+  tv.automaticQuoteSubstitutionEnabled = NO;
+  tv.automaticDashSubstitutionEnabled = NO;
+  tv.textContainerInset = NSMakeSize(4, 4);
+  tv.verticallyResizable = YES;
+  tv.horizontallyResizable = NO;
+  tv.autoresizingMask = NSViewWidthSizable;
+  tv.minSize = NSMakeSize(0, 0);
+  tv.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+  tv.textContainer.widthTracksTextView = YES;
+  tv.delegate = self;
+  tv.accessibilityLabel = @"Prompt";
+  tv.accessibilityHelp = @"Return sends, Shift-Return adds a line.";
+  __weak Composer *weakSelf = self;
+  tv.onFocus = ^(BOOL f) { weakSelf.card.focused = f; };
+  self.textScroll = [[NSScrollView alloc] init];
+  self.textScroll.drawsBackground = NO;
+  self.textScroll.borderType = NSNoBorder;
+  self.textScroll.hasVerticalScroller = YES;
+  self.textScroll.autohidesScrollers = YES;
+  self.textScroll.documentView = tv;
+  self.textScroll.translatesAutoresizingMaskIntoConstraints = NO;
+  self.textHeight = [self.textScroll.heightAnchor constraintEqualToConstant:[self minTextHeight]];
+  self.textHeight.active = YES;
+
+  // The rail's own items; the panel adds its settings around them (setLeading:trailing:).
+  self.attachButton = [PillButton pill:nil symbol:@"paperclip" target:self action:@selector(attach)];
+  self.attachButton.accessibilityLabel = @"Attach files";
+  self.attachButton.toolTip = @"Attach files";
+
+  self.micButton = [PillButton pill:nil symbol:@"mic" target:self action:@selector(mic)];
+  self.micButton.accessibilityLabel = @"Voice input";
+  self.micButton.toolTip = @"Dictate (⌥Space to talk and send)";
+
+  self.submitButton = [PillButton pill:nil symbol:@"arrow.right" target:self action:@selector(submit)];
+  self.submitButton.image = Symbol(@"arrow.right", 13, NSFontWeightBold, nil);
+  self.submitButton.fill = NSColor.controlAccentColor;
+  self.submitButton.contentTintColor = NSColor.whiteColor;
+  self.submitButton.accessibilityLabel = @"Send";
+  self.submitButton.toolTip = @"Send (Return)";
+
+  self.rail = [[NSStackView alloc] init];
+  self.rail.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+  self.rail.alignment = NSLayoutAttributeCenterY;
+  self.rail.spacing = 8;
+  self.rail.distribution = NSStackViewDistributionFill;
+  [self setLeading:@[] trailing:@[]];
+
+  NSStackView *inner = [NSStackView stackViewWithViews:@[ self.attachRow, self.textScroll, self.rail ]];
+  inner.orientation = NSUserInterfaceLayoutOrientationVertical;
+  inner.alignment = NSLayoutAttributeLeading;
+  inner.spacing = 8;
+  inner.edgeInsets = NSEdgeInsetsMake(8, 8, 8, 8);
+  inner.detachesHiddenViews = YES;
+  inner.translatesAutoresizingMaskIntoConstraints = NO;
+
+  self.card = [[ComposerCard alloc] init];
+  self.card.wantsLayer = YES;
+  self.card.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.card addSubview:inner];
+  [NSLayoutConstraint activateConstraints:@[
+    [inner.leadingAnchor constraintEqualToAnchor:self.card.leadingAnchor],
+    [inner.trailingAnchor constraintEqualToAnchor:self.card.trailingAnchor],
+    [inner.topAnchor constraintEqualToAnchor:self.card.topAnchor],
+    [inner.bottomAnchor constraintEqualToAnchor:self.card.bottomAnchor],
+    [self.textScroll.widthAnchor constraintEqualToAnchor:inner.widthAnchor constant:-16],
+    [self.rail.widthAnchor constraintEqualToAnchor:inner.widthAnchor constant:-16],
+    [self.attachRow.widthAnchor constraintLessThanOrEqualToAnchor:inner.widthAnchor constant:-16],
+  ]];
+  // Clicking the card's empty space focuses the prompt.
+  [self.card addGestureRecognizer:[[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(focus)]];
+
+  // Suggestions, above the card: fill and focus the prompt (and pick Fix or Talk).
+  NSArray *suggestions = @[ @[ @"Fix the bug on my screen", @"fix" ], @[ @"Explain this repo", @"talk" ], @[ @"Find flaky tests", @"talk" ] ];
+  NSMutableArray *pills = [NSMutableArray array];
+  for (NSArray *s in suggestions) {
+    PillButton *p = [PillButton pill:s[0] symbol:nil target:self action:@selector(pickSuggestion:)];
+    p.font = [NSFont systemFontOfSize:11];
+    p.height = 24;
+    p.fill = [NSColor.windowBackgroundColor colorWithAlphaComponent:0.55];
+    p.stroke = NSColor.separatorColor;
+    p.contentTintColor = NSColor.secondaryLabelColor;
+    p.identifier = s[1];
+    p.accessibilityLabel = [NSString stringWithFormat:@"Suggestion: %@", s[0]];
+    [pills addObject:p];
+  }
+  NSStackView *sugg = [NSStackView stackViewWithViews:pills];
+  sugg.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+  sugg.spacing = 8;
+
+  [self addArrangedSubview:sugg];
+  [self addArrangedSubview:self.card];
+  [self.card.widthAnchor constraintEqualToAnchor:self.widthAnchor].active = YES;
+  [self refresh];
+}
+
+// Rail: leading items, then Attach, a flexible gap, trailing items, mic and submit.
+- (void)setLeading:(NSArray<NSView *> *)leading trailing:(NSArray<NSView *> *)trailing {
+  for (NSView *v in [self.rail.arrangedSubviews copy]) [v removeFromSuperview];
+  NSView *gap = [[NSView alloc] init];
+  [gap setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  [gap setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  NSMutableArray *all = [NSMutableArray arrayWithArray:leading];
+  [all addObjectsFromArray:@[ self.attachButton, gap ]];
+  [all addObjectsFromArray:trailing];
+  [all addObjectsFromArray:@[ self.micButton, self.submitButton ]];
+  for (NSView *v in all) {
+    [self.rail addArrangedSubview:v];
+    if (v != gap) [v.heightAnchor constraintEqualToConstant:kRail].active = YES;
+  }
+  // 8pt between groups, 4pt inside the icon cluster on the right.
+  NSMutableArray *cluster = [NSMutableArray arrayWithArray:trailing.count > 1 ? [trailing subarrayWithRange:NSMakeRange(1, trailing.count - 1)] : @[]];
+  [cluster addObject:self.micButton];
+  for (NSView *v in cluster) [self.rail setCustomSpacing:4 afterView:v];
+}
+
+- (CGFloat)lineHeight { return [self.textView.layoutManager defaultLineHeightForFont:self.textView.font]; }
+- (CGFloat)minTextHeight { return ceil(2 * [self lineHeight] + 2 * self.textView.textContainerInset.height); }
+
+- (NSString *)text { return self.textView.string; }
+- (void)setText:(NSString *)t {
+  self.textView.string = t ?: @"";
+  [self.textView setSelectedRange:NSMakeRange(self.textView.string.length, 0)];
+  [self refresh];
+}
+
+- (BOOL)hasText {
+  return [self.textView.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
+}
+
+// Height follows the text (2 lines to 160pt); submit is 40% until there is text.
+- (void)refresh {
+  NSTextView *tv = self.textView;
+  [tv.layoutManager ensureLayoutForTextContainer:tv.textContainer];
+  CGFloat used = [tv.layoutManager usedRectForTextContainer:tv.textContainer].size.height + 2 * tv.textContainerInset.height;
+  CGFloat h = MIN(MAX(ceil(used), [self minTextHeight]), 160);
+  if (h != self.textHeight.constant) {
+    BOOL still = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+      ctx.duration = still ? 0 : 0.12;
+      ctx.allowsImplicitAnimation = YES;
+      self.textHeight.animator.constant = h;
+      [self.window.contentView layoutSubtreeIfNeeded];
+    }];
+  }
+  if (used > 160) [tv scrollRangeToVisible:tv.selectedRange];
+  self.submitButton.alphaValue = ([self hasText] && !self.busy) ? 1.0 : 0.4;
+  tv.needsDisplay = YES;
+}
+
+- (void)textDidChange:(NSNotification *)n { [self refresh]; }
+
+// Return sends; Shift-Return adds a line; Return while composing (IME) commits the text.
+- (BOOL)textView:(NSTextView *)tv doCommandBySelector:(SEL)sel {
+  if (sel == @selector(insertNewline:) || sel == @selector(insertLineBreak:)) {
+    if (tv.hasMarkedText) return NO;
+    if ((self.textView.keyModifiers & NSEventModifierFlagShift) || sel == @selector(insertLineBreak:)) {
+      [tv insertNewlineIgnoringFieldEditor:nil];
+      return YES;
+    }
+    [self submit];
+    return YES;
+  }
+  return NO;
+}
+
+- (void)submit {
+  if ((![self hasText] || self.busy) && !self.listening) return;
+  if (self.onSubmit) self.onSubmit();
+}
+
+- (NSDictionary *)payload {
+  return @{
+    @"query" : [self.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet],
+    @"scope" : self.scope,
+    @"deepSearch" : @(self.deep),
+    @"attachments" : [self.attachments copy],
+  };
+}
+
+- (void)clear {
+  self.text = @"";
+  [self.attachments removeAllObjects];
+  [self renderAttachments];
+}
+
+- (void)focus { [self.window makeFirstResponder:self.textView]; }
+
+- (void)setBusy:(BOOL)b {
+  _busy = b;
+  [self refresh];
+}
+
+- (void)setListening:(BOOL)l {
+  _listening = l;
+  self.micButton.image = Symbol(l ? @"mic.fill" : @"mic", 12, NSFontWeightMedium, nil);
+  self.micButton.fill = l ? [NSColor.systemRedColor colorWithAlphaComponent:0.18] : nil;
+  self.micButton.contentTintColor = l ? NSColor.systemRedColor : NSColor.secondaryLabelColor;
+  self.micButton.accessibilityLabel = l ? @"Stop listening" : @"Voice input";
+}
+
+- (void)mic {
+  if (self.onMic) self.onMic();
+}
+
+#pragma mark Attachments
+
+- (void)attach {
+  NSOpenPanel *op = [NSOpenPanel openPanel];
+  op.canChooseFiles = YES;
+  op.canChooseDirectories = YES;
+  op.allowsMultipleSelection = YES;
+  op.prompt = @"Attach";
+  op.message = @"Attach files for the agents to read.";
+  NSWindowLevel level = self.window.level;
+  self.window.level = NSNormalWindowLevel;
+  [NSApp activateIgnoringOtherApps:YES];
+  if ([op runModal] == NSModalResponseOK) {
+    for (NSURL *u in op.URLs)
+      if (![self.attachments containsObject:u.path]) [self.attachments addObject:u.path];
+    [self renderAttachments];
+  }
+  self.window.level = level;
+  [self.window makeKeyAndOrderFront:nil];
+  [self focus];
+}
+
+- (void)renderAttachments {
+  for (NSView *v in [self.attachRow.arrangedSubviews copy]) [v removeFromSuperview];
+  for (NSUInteger i = 0; i < self.attachments.count; i++) {
+    NSString *name = self.attachments[i].lastPathComponent;
+    NSString *shown = name.length > 22 ? [[name substringToIndex:20] stringByAppendingString:@"…"] : name;
+    PillButton *chip = [PillButton pill:shown symbol:@"xmark" target:self action:@selector(removeAttachment:)];
+    chip.image = Symbol(@"xmark", 8, NSFontWeightBold, nil);
+    chip.imagePosition = NSImageTrailing;
+    chip.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+    chip.height = 24;
+    chip.padX = 8;
+    chip.fill = NSColor.quaternaryLabelColor;
+    chip.stroke = NSColor.separatorColor;
+    chip.contentTintColor = NSColor.labelColor;
+    chip.tag = (NSInteger)i;
+    chip.toolTip = self.attachments[i];
+    chip.accessibilityLabel = [NSString stringWithFormat:@"Remove %@", name];
+    [self.attachRow addArrangedSubview:chip];
+  }
+  self.attachRow.hidden = self.attachments.count == 0;
+}
+
+- (void)removeAttachment:(NSButton *)b {
+  if (b.tag >= 0 && b.tag < (NSInteger)self.attachments.count) [self.attachments removeObjectAtIndex:b.tag];
+  [self renderAttachments];
+  [self focus];
+}
+
+#pragma mark Suggestions
+
+- (void)pickSuggestion:(NSButton *)b {
+  if (self.onSuggestion) self.onSuggestion(b.identifier);
+  self.text = b.title;
+  [self focus];
+}
+
+@end
+
 #pragma mark - App
 
-@interface App : NSObject <NSApplicationDelegate, NSTextFieldDelegate>
+static NSString *const kScopeIds[] = {@"all-web", @"academic", @"code-docs", @"workspace"};
+static NSString *const kScopeLabels[] = {@"All Web", @"Academic", @"Code & Docs", @"Workspace"};
+static NSString *const kScopeIcons[] = {@"globe", @"graduationcap", @"chevron.left.forwardslash.chevron.right", @"folder"};
+
+static NSInteger ScopeIndex(NSString *s) {
+  for (int i = 0; i < 4; i++) if ([kScopeIds[i] isEqual:s]) return i;
+  return 0;
+}
+
+@interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property NSStatusItem *item;
 @property FXPanel *panel;
-@property NSTextField *repoLabel, *status, *input;
-@property NSButton *repoButton, *micButton, *sendButton, *screenBox, *speakBox;
-@property NSSegmentedControl *mode;
-@property NSPopUpButton *geminiModel;
-@property NSMutableDictionary<NSString *, NSButton *> *agentBoxes, *signInButtons;
+@property NSTextField *status;
+@property Composer *composer;
+// The panel's settings, all on the composer's rail.
+@property PillButton *repoPill, *agentsPill, *fixPill, *talkPill, *screenToggle, *speakToggle;
+@property NSMutableSet<NSString *> *agentsOn;  // ticked agents; only signed-in ones are sent
+@property BOOL talkMode;
 @property NSStackView *results;
 @property NSScrollView *scroll;
 @property TraceView *traceView;
@@ -359,8 +850,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
   gApp = self;
   self.spoken = [NSMutableSet set];
-  self.agentBoxes = [NSMutableDictionary dictionary];
-  self.signInButtons = [NSMutableDictionary dictionary];
+  self.agentsOn = [NSMutableSet setWithObjects:@"claude", @"codex", @"gemini", nil];
   self.voice = [[AVSpeechSynthesizer alloc] init];
   self.version = -1;
 
@@ -397,9 +887,9 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self testSubmit:text tries:n + 1]; });
     return;
   }
-  self.input.stringValue = text;
-  self.screenBox.state = NSControlStateValueOff;
-  self.mode.selectedSegment = 0;
+  self.composer.text = text;
+  self.screenToggle.on = NO;
+  [self setTalk:NO];
   [self send];
 }
 
@@ -449,8 +939,27 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   return b;
 }
 
+- (PillButton *)menuPill:(NSString *)symbol action:(SEL)sel maxWidth:(CGFloat)w {
+  PillButton *p = [PillButton pill:@"…" symbol:symbol target:self action:sel];
+  p.fill = NSColor.quaternaryLabelColor;
+  p.stroke = NSColor.separatorColor;
+  p.maxWidth = w;
+  p.padX = 8;
+  [p setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  return p;
+}
+
+- (PillButton *)iconToggle:(NSString *)symbol label:(NSString *)label tip:(NSString *)tip action:(SEL)sel {
+  PillButton *t = [PillButton pill:nil symbol:symbol target:self action:sel];
+  t.toggle = YES;
+  t.on = YES;
+  t.accessibilityLabel = label;
+  t.toolTip = tip;
+  return t;
+}
+
 - (void)buildPanel {
-  NSRect frame = NSMakeRect(0, 0, 470, 660);
+  NSRect frame = NSMakeRect(0, 0, 576, 720);
   self.panel = [[FXPanel alloc] initWithContentRect:frame
                                           styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskResizable
                                             backing:NSBackingStoreBuffered
@@ -462,7 +971,7 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   self.panel.movableByWindowBackground = YES;
   self.panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
   self.panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-  self.panel.minSize = NSMakeSize(420, 480);
+  self.panel.minSize = NSMakeSize(576, 520);
 
   GradientView *bg = [[GradientView alloc] initWithFrame:frame];
   bg.layer.cornerRadius = 20;
@@ -479,76 +988,57 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
   NSStackView *header = Row(@[ title, hint, spacer, close ]);
 
-  // Repo
-  self.repoLabel = Label(@"No repo picked", 12, NSFontWeightMedium, 0.9);
-  self.repoLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-  self.repoLabel.maximumNumberOfLines = 1;
-  self.repoButton = [self button:@"Choose repo…" action:@selector(chooseRepo)];
-  NSView *sp2 = [[NSView alloc] init];
-  [sp2 setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-  NSStackView *repoRow = Row(@[ self.repoLabel, sp2, self.repoButton ]);
+  // The composer, with every setting on its rail:
+  //   repo ⌄ · agents ⌄ (agents, Gemini model, scope, Deep) · Attach … Fix|Talk · screen · speak · mic · →
+  self.composer = [[Composer alloc] init];
+  self.composer.translatesAutoresizingMaskIntoConstraints = NO;
+  __weak App *weakApp = self;
+  self.composer.onSubmit = ^{ [weakApp send]; };
+  self.composer.onMic = ^{ [weakApp toggleListening]; };
+  self.composer.onSuggestion = ^(NSString *mode) { [weakApp setTalk:[mode isEqual:@"talk"]]; };
 
-  // Agents
-  NSMutableArray *agentViews = [NSMutableArray array];
-  for (int i = 0; i < 3; i++) {
-    NSString *a = kAgents[i];
-    NSButton *box = [NSButton checkboxWithTitle:AgentLabel(a) target:nil action:nil];
-    box.state = NSControlStateValueOn;
-    box.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-    self.agentBoxes[a] = box;
-    NSButton *sign = [self button:@"Sign in" action:@selector(signIn:)];
-    sign.identifier = a;
-    sign.hidden = YES;
-    self.signInButtons[a] = sign;
-    [agentViews addObject:Row(@[ box, sign ])];
+  self.repoPill = [self menuPill:@"folder" action:@selector(openRepoMenu) maxWidth:136];
+  self.agentsPill = [self menuPill:@"globe" action:@selector(openAgentsMenu) maxWidth:136];
+
+  self.fixPill = [PillButton pill:@"Fix" symbol:nil target:self action:@selector(pickFix)];
+  self.talkPill = [PillButton pill:@"Talk" symbol:nil target:self action:@selector(pickTalk)];
+  for (PillButton *p in @[ self.fixPill, self.talkPill ]) {
+    p.radio = YES;
+    p.height = kRail - 4;
+    p.padX = 8;
   }
-  NSStackView *agentRow = Row(agentViews);
-  agentRow.spacing = 14;
+  self.fixPill.accessibilityLabel = @"Fix mode";
+  self.fixPill.toolTip = @"Fix: each agent fixes it on its own branch";
+  self.talkPill.accessibilityLabel = @"Talk mode";
+  self.talkPill.toolTip = @"Talk: ask the agents, they answer out loud";
+  NSStackView *modeSeg = [NSStackView stackViewWithViews:@[ self.fixPill, self.talkPill ]];
+  modeSeg.spacing = 0;
+  modeSeg.edgeInsets = NSEdgeInsetsMake(2, 2, 2, 2);
+  modeSeg.wantsLayer = YES;
+  modeSeg.layer.cornerRadius = kRail / 2;
+  modeSeg.layer.borderWidth = 1;
+  modeSeg.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.12].CGColor;
+  modeSeg.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.05].CGColor;
+  modeSeg.accessibilityElement = YES;
+  modeSeg.accessibilityRole = NSAccessibilityRadioGroupRole;
+  modeSeg.accessibilityLabel = @"Mode";
 
-  self.geminiModel = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-  self.geminiModel.controlSize = NSControlSizeSmall;
-  self.geminiModel.font = [NSFont systemFontOfSize:11];
-  self.geminiModel.target = self;
-  self.geminiModel.action = @selector(pickGeminiModel);
-  NSStackView *modelRow = Row(@[ Label(@"Gemini model", 11, NSFontWeightRegular, 0.7), self.geminiModel ]);
-
-  self.mode = [NSSegmentedControl segmentedControlWithLabels:@[ @"Fix it", @"Talk" ]
-                                                trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                      target:self
-                                                      action:@selector(modeChanged)];
-  self.mode.selectedSegment = 0;
-  self.screenBox = [NSButton checkboxWithTitle:@"Show my screen" target:nil action:nil];
-  self.screenBox.state = NSControlStateValueOn;
-  self.speakBox = [NSButton checkboxWithTitle:@"Speak replies" target:nil action:nil];
-  self.speakBox.state = NSControlStateValueOn;
-  NSStackView *optRow = Row(@[ self.mode, self.screenBox, self.speakBox ]);
-  optRow.spacing = 12;
-
-  self.input = [[NSTextField alloc] init];
-  self.input.placeholderString = @"Say or type: fix this, the button overlaps…";
-  self.input.font = [NSFont systemFontOfSize:13];
-  self.input.delegate = self;
-  self.input.bezelStyle = NSTextFieldRoundedBezel;
-  self.input.target = self;
-  self.input.action = @selector(send);
-  self.micButton = [self button:@"Mic" action:@selector(toggleListening)];
-  self.sendButton = [self button:@"Send" action:@selector(send)];
-  self.sendButton.keyEquivalent = @"\r";
-  NSStackView *inputRow = Row(@[ self.input, self.micButton, self.sendButton ]);
-  [self.input setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  self.screenToggle = [self iconToggle:@"display" label:@"Show my screen" tip:@"Show my screen: send a screenshot with the request"
+                                action:@selector(toggleScreen)];
+  self.speakToggle = [self iconToggle:@"speaker.wave.2" label:@"Speak replies" tip:@"Speak replies out loud"
+                               action:@selector(toggleSpeak)];
+  [self.composer setLeading:@[ self.repoPill, self.agentsPill ]
+                   trailing:@[ modeSeg, self.screenToggle, self.speakToggle ]];
+  [self setTalk:NO];
 
   self.status = Label(@"", 11, NSFontWeightRegular, 0.8);
-
-  NSView *controls = Card(@[ repoRow, agentRow, modelRow, optRow, inputRow, self.status ], 10);
-  for (NSView *v in @[ repoRow, inputRow ]) {
-    [v.widthAnchor constraintEqualToAnchor:controls.widthAnchor constant:-28].active = YES;
-  }
+  self.status.hidden = YES;
 
   // Results
   self.results = [[NSStackView alloc] init];
   self.results.orientation = NSUserInterfaceLayoutOrientationVertical;
   self.results.alignment = NSLayoutAttributeLeading;
-  self.results.spacing = 10;
+  self.results.spacing = 8;
   self.results.translatesAutoresizingMaskIntoConstraints = NO;
   FlippedView *doc = [[FlippedView alloc] init];
   doc.translatesAutoresizingMaskIntoConstraints = NO;
@@ -581,8 +1071,7 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   self.traceHeight.active = YES;
   self.traceDetail = Label(@"Click a span for its detail.", 10, NSFontWeightRegular, 0.6);
   self.traceDetail.font = [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightRegular];
-  __weak App *weakSelf = self;
-  self.traceView.onSelect = ^(NSDictionary *sp) { [weakSelf showSpan:sp]; };
+  self.traceView.onSelect = ^(NSDictionary *sp) { [weakApp showSpan:sp]; };
   self.traceCard = [NSStackView stackViewWithViews:@[ self.traceScroll, self.traceDetail ]];
   self.traceCard.orientation = NSUserInterfaceLayoutOrientationVertical;
   self.traceCard.alignment = NSLayoutAttributeLeading;
@@ -597,12 +1086,16 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   [self.traceDetail.widthAnchor constraintEqualToAnchor:self.traceCard.widthAnchor constant:-24].active = YES;
   self.traceCard.hidden = YES;
 
-  NSStackView *main = [NSStackView stackViewWithViews:@[ header, controls, self.traceCard, self.scroll ]];
+  // Top to bottom: header, results (they take the free height), trace, status, then the
+  // suggestions and the composer docked at the bottom. 16pt margins, 8pt gaps.
+  NSStackView *main = [NSStackView stackViewWithViews:@[ header, self.scroll, self.traceCard, self.status, self.composer ]];
   main.orientation = NSUserInterfaceLayoutOrientationVertical;
   main.alignment = NSLayoutAttributeLeading;
-  main.spacing = 12;
+  main.spacing = 8;
+  main.detachesHiddenViews = YES;
   main.edgeInsets = NSEdgeInsetsMake(16, 16, 16, 16);
   main.translatesAutoresizingMaskIntoConstraints = NO;
+  [main setCustomSpacing:16 afterView:header];
   [bg addSubview:main];
   [NSLayoutConstraint activateConstraints:@[
     [main.leadingAnchor constraintEqualToAnchor:bg.leadingAnchor],
@@ -610,11 +1103,13 @@ static NSStackView *Row(NSArray<NSView *> *views) {
     [main.topAnchor constraintEqualToAnchor:bg.topAnchor],
     [main.bottomAnchor constraintEqualToAnchor:bg.bottomAnchor],
     [header.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-32],
-    [controls.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-32],
+    [self.composer.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-32],
     [self.traceCard.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-32],
     [self.scroll.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-32],
+    [self.status.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-48],
   ]];
   [self.scroll setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
+  [self.scroll setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
 }
 
 - (void)togglePanel {
@@ -630,10 +1125,164 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   }
   [self.panel makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];
-  [self.panel makeFirstResponder:self.input];
+  [self.composer focus];
 }
 
 - (void)hidePanel { [self.panel orderOut:nil]; }
+
+#pragma mark Rail settings
+
+- (NSString *)repoPath { return [self.snap[@"repo"] isKindOfClass:NSString.class] ? self.snap[@"repo"] : nil; }
+- (NSString *)repoBranch { return [self.snap[@"branch"] isKindOfClass:NSString.class] ? self.snap[@"branch"] : nil; }
+
+// Agents that are ticked and signed in: the ones a request goes to.
+- (NSArray<NSString *> *)activeAgents {
+  NSMutableArray *a = [NSMutableArray array];
+  for (int i = 0; i < 3; i++)
+    if ([self.agentsOn containsObject:kAgents[i]] && [self.snap[@"sign_in"][kAgents[i]] isEqual:@"ready"]) [a addObject:kAgents[i]];
+  return a;
+}
+
+- (void)updateRail {
+  NSString *repo = [self repoPath], *branch = [self repoBranch];
+  NSString *repoText = repo ? [NSString stringWithFormat:@"%@ · %@", repo.lastPathComponent, branch ?: @"?"] : @"Choose repo";
+  self.repoPill.attributedTitle = PillTitle(repoText, YES);
+  self.repoPill.accessibilityLabel = repo ? [NSString stringWithFormat:@"Repo: %@, branch %@", repo.lastPathComponent, branch ?: @"unknown"] : @"Choose repo";
+  self.repoPill.toolTip = repo ? [repo stringByAbbreviatingWithTildeInPath] : @"Pick the git repo the agents work on";
+  [self.repoPill invalidateIntrinsicContentSize];
+
+  NSArray *active = [self activeAgents];
+  NSString *who = active.count == 1 ? AgentLabel(active[0]) : [NSString stringWithFormat:@"%lu agents", (unsigned long)active.count];
+  NSInteger si = ScopeIndex(self.composer.scope);
+  self.agentsPill.attributedTitle = PillTitle(self.composer.deep ? [who stringByAppendingString:@" · Deep"] : who, YES);
+  self.agentsPill.image = Symbol(kScopeIcons[si], 12, NSFontWeightMedium, nil);
+  self.agentsPill.contentTintColor = self.composer.deep ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
+  NSMutableArray *names = [NSMutableArray array];
+  for (NSString *a in active) [names addObject:AgentLabel(a)];
+  NSString *desc = [NSString stringWithFormat:@"Agents: %@. Scope: %@. Deep search %@.", names.count ? [names componentsJoinedByString:@", "] : @"none",
+                                              kScopeLabels[si], self.composer.deep ? @"on" : @"off"];
+  self.agentsPill.accessibilityLabel = desc;
+  self.agentsPill.toolTip = desc;
+  [self.agentsPill invalidateIntrinsicContentSize];
+}
+
+- (void)popUp:(NSMenu *)m under:(NSView *)v {
+  [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, v.bounds.size.height + 4) inView:v];
+}
+
+- (void)openRepoMenu {
+  NSString *repo = [self repoPath];
+  if (!repo) { [self chooseRepo]; return; }
+  NSMenu *m = [[NSMenu alloc] initWithTitle:@"Repo"];
+  NSMenuItem *path = [[NSMenuItem alloc] initWithTitle:[repo stringByAbbreviatingWithTildeInPath] action:nil keyEquivalent:@""];
+  path.image = Symbol(@"folder", 13, NSFontWeightRegular, nil);
+  path.enabled = NO;
+  [m addItem:path];
+  NSMenuItem *br = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Branch: %@", [self repoBranch] ?: @"?"] action:nil keyEquivalent:@""];
+  br.image = Symbol(@"arrow.triangle.branch", 13, NSFontWeightRegular, nil);
+  br.enabled = NO;
+  [m addItem:br];
+  [m addItem:NSMenuItem.separatorItem];
+  NSMenuItem *ch = [[NSMenuItem alloc] initWithTitle:@"Change…" action:@selector(chooseRepo) keyEquivalent:@""];
+  ch.target = self;
+  [m addItem:ch];
+  [self popUp:m under:self.repoPill];
+}
+
+- (void)openAgentsMenu {
+  NSMenu *m = [[NSMenu alloc] initWithTitle:@"Agents"];
+  m.autoenablesItems = NO;
+  [m addItem:[NSMenuItem sectionHeaderWithTitle:@"Agents"]];
+  NSDictionary *signIn = self.snap[@"sign_in"];
+  for (int i = 0; i < 3; i++) {
+    NSString *a = kAgents[i], *st = signIn[a];
+    NSString *t = st == nil ? [AgentLabel(a) stringByAppendingString:@" (checking…)"]
+                : [st isEqual:@"missing"] ? [AgentLabel(a) stringByAppendingString:@" (not installed)"]
+                : [st isEqual:@"signin"]  ? [AgentLabel(a) stringByAppendingString:@" (signed out)"]
+                                          : AgentLabel(a);
+    NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:t action:@selector(toggleAgent:) keyEquivalent:@""];
+    it.target = self;
+    it.representedObject = a;
+    it.enabled = [st isEqual:@"ready"];
+    it.state = [self.agentsOn containsObject:a] && it.enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    [m addItem:it];
+    if ([st isEqual:@"signin"]) {
+      NSMenuItem *s = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Sign in to %@…", AgentLabel(a)] action:@selector(signIn:) keyEquivalent:@""];
+      s.target = self;
+      s.representedObject = a;
+      s.indentationLevel = 1;
+      [m addItem:s];
+    }
+  }
+  NSMenuItem *gm = [[NSMenuItem alloc] initWithTitle:@"Gemini model" action:nil keyEquivalent:@""];
+  NSMenu *sub = [[NSMenu alloc] initWithTitle:@"Gemini model"];
+  for (NSString *model in self.snap[@"gemini_models"]) {
+    NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:model action:@selector(pickGeminiModel:) keyEquivalent:@""];
+    it.target = self;
+    it.state = [model isEqual:self.snap[@"gemini_model"]] ? NSControlStateValueOn : NSControlStateValueOff;
+    [sub addItem:it];
+  }
+  gm.submenu = sub;
+  [m addItem:gm];
+
+  [m addItem:NSMenuItem.separatorItem];
+  [m addItem:[NSMenuItem sectionHeaderWithTitle:@"Scope"]];
+  NSInteger cur = ScopeIndex(self.composer.scope);
+  for (int i = 0; i < 4; i++) {
+    NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:kScopeLabels[i] action:@selector(pickScope:) keyEquivalent:@""];
+    it.target = self;
+    it.image = Symbol(kScopeIcons[i], 13, NSFontWeightRegular, kScopeLabels[i]);
+    it.representedObject = kScopeIds[i];
+    it.state = i == cur ? NSControlStateValueOn : NSControlStateValueOff;
+    [m addItem:it];
+  }
+  [m addItem:NSMenuItem.separatorItem];
+  NSMenuItem *deep = [[NSMenuItem alloc] initWithTitle:@"Deep search" action:@selector(toggleDeep) keyEquivalent:@""];
+  deep.target = self;
+  deep.toolTip = @"More review rounds and higher effort";
+  deep.state = self.composer.deep ? NSControlStateValueOn : NSControlStateValueOff;
+  [m addItem:deep];
+  [self popUp:m under:self.agentsPill];
+}
+
+- (void)toggleAgent:(NSMenuItem *)it {
+  NSString *a = it.representedObject;
+  if ([self.agentsOn containsObject:a]) [self.agentsOn removeObject:a];
+  else [self.agentsOn addObject:a];
+  [self updateRail];
+}
+
+- (void)pickScope:(NSMenuItem *)it {
+  self.composer.scope = it.representedObject;
+  [self updateRail];
+  [self.composer focus];
+}
+
+- (void)toggleDeep {
+  self.composer.deep = !self.composer.deep;
+  [self updateRail];
+}
+
+- (void)pickGeminiModel:(NSMenuItem *)it {
+  fx_set_gemini_model(it.title.UTF8String);
+  [self poll];
+}
+
+- (void)setTalk:(BOOL)talk {
+  self.talkMode = talk;
+  self.fixPill.on = !talk;
+  self.talkPill.on = talk;
+  self.composer.textView.accessibilityHelp = talk ? @"Ask the agents anything about your project. Return sends, Shift-Return adds a line."
+                                                  : @"Describe the bug to fix. Return sends, Shift-Return adds a line.";
+}
+
+- (void)pickFix { [self setTalk:NO]; }
+- (void)pickTalk { [self setTalk:YES]; }
+- (void)toggleScreen { self.screenToggle.on = !self.screenToggle.on; }
+- (void)toggleSpeak {
+  self.speakToggle.on = !self.speakToggle.on;
+  if (!self.speakToggle.on) [self.voice stopSpeakingAtBoundary:AVSpeechBoundaryWord];
+}
 
 #pragma mark Actions
 
@@ -653,35 +1302,33 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   [self poll];
 }
 
-- (void)pickGeminiModel { fx_set_gemini_model(self.geminiModel.titleOfSelectedItem.UTF8String); }
-
-- (void)modeChanged {
-  self.input.placeholderString = self.mode.selectedSegment == 0 ? @"Say or type: fix this, the button overlaps…"
-                                                                 : @"Ask the agents anything about your project…";
-}
-
-- (void)signIn:(NSButton *)b {
-  char *c = fx_login_command(b.identifier.UTF8String);
+- (void)signIn:(id)sender {
+  NSString *agent = [sender isKindOfClass:NSMenuItem.class] ? [sender representedObject] : [sender identifier];
+  char *c = fx_login_command(agent.UTF8String);
   NSString *cmd = [NSString stringWithUTF8String:c];
   fx_free(c);
   NSString *src = [NSString stringWithFormat:@"tell application \"Terminal\"\nactivate\ndo script \"%@\"\nend tell", cmd];
   NSDictionary *err = nil;
   [[[NSAppleScript alloc] initWithSource:src] executeAndReturnError:&err];
   [self setStatusText:err ? [NSString stringWithFormat:@"Run this in Terminal: %@", cmd]
-                          : [NSString stringWithFormat:@"Finish %@'s sign-in in Terminal and your browser.", AgentLabel(b.identifier)]];
+                          : [NSString stringWithFormat:@"Finish %@'s sign-in in Terminal and your browser.", AgentLabel(agent)]];
 }
 
-- (void)setStatusText:(NSString *)s { self.status.stringValue = s ?: @""; }
+- (void)setStatusText:(NSString *)s {
+  self.status.stringValue = s ?: @"";
+  self.status.hidden = !s.length;
+}
 
 - (void)send {
   if (self.listening) { [self stopListening:YES]; return; }
-  NSString *text = [self.input.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  if (self.composer.busy) return;
+  // The composer's payload: { query, scope, deepSearch, attachments }.
+  NSDictionary *payload = [self.composer payload];
+  NSString *text = payload[@"query"];
   if (!text.length) return;
 
-  NSString *mode = self.mode.selectedSegment == 0 ? @"fix" : @"talk";
-  NSMutableArray *agents = [NSMutableArray array];
-  for (int i = 0; i < 3; i++)
-    if (self.agentBoxes[kAgents[i]].state == NSControlStateValueOn && self.agentBoxes[kAgents[i]].enabled) [agents addObject:kAgents[i]];
+  NSString *mode = self.talkMode ? @"talk" : @"fix";
+  NSMutableArray *agents = [[self activeAgents] mutableCopy];
 
   // "Claude, why is…" or "ask Gemini …" talks to that agent alone.
   NSString *lower = text.lowercaseString;
@@ -697,20 +1344,21 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   }
   if ([lower hasPrefix:@"fix "] || [lower isEqual:@"fix this"] || [lower containsString:@"fix this"]) mode = @"fix";
 
-  BOOL screen = self.screenBox.state == NSControlStateValueOn;
-  NSDictionary *req = @{@"mode" : mode, @"text" : text, @"agents" : agents, @"screen" : @(screen)};
+  BOOL screen = self.screenToggle.on;
+  NSDictionary *req = @{@"mode" : mode, @"text" : text, @"agents" : agents, @"screen" : @(screen),
+                        @"scope" : payload[@"scope"], @"deep" : payload[@"deepSearch"], @"attachments" : payload[@"attachments"]};
   NSString *json = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
-  self.sendButton.enabled = NO;
+  self.composer.busy = YES;
   [self setStatusText:screen ? @"Looking at your screen through Freefall…" : @"Sending…"];
   if (screen) [self.panel orderOut:nil];
 
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     NSDictionary *r = Core(fx_submit(json.UTF8String));
     dispatch_async(dispatch_get_main_queue(), ^{
-      self.sendButton.enabled = YES;
+      self.composer.busy = NO;
       if (screen) [self showPanel];
       if ([r[@"ok"] boolValue]) {
-        self.input.stringValue = @"";
+        [self.composer clear];
         NSMutableArray *names = [NSMutableArray array];
         for (NSString *a in agents) [names addObject:AgentLabel(a)];
         [self setStatusText:[NSString stringWithFormat:@"%@ %@ on it.", [names componentsJoinedByString:@", "], names.count == 1 ? @"is" : @"are"]];
@@ -788,18 +1436,18 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   NSError *err = nil;
   if (![self.audio startAndReturnError:&err]) { [self setStatusText:err.localizedDescription]; return; }
   self.listening = YES;
-  self.micButton.title = @"Stop";
-  [self setStatusText:@"Listening… press ⌥Space again to send."];
-  self.input.stringValue = @"";
+  self.composer.listening = YES;
+  [self setStatusText:@"Listening… press ⌥Space or Return to send, the mic to stop."];
+  self.composer.text = @"";
   self.task = [self.recognizer recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *res, NSError *e) {
-    if (res) dispatch_async(dispatch_get_main_queue(), ^{ self.input.stringValue = res.bestTranscription.formattedString; });
+    if (res) dispatch_async(dispatch_get_main_queue(), ^{ self.composer.text = res.bestTranscription.formattedString; });
   }];
 }
 
 - (void)stopListening:(BOOL)thenSend {
   if (!self.listening) return;
   self.listening = NO;
-  self.micButton.title = @"Mic";
+  self.composer.listening = NO;
   [self.audio stop];
   [self.audio.inputNode removeTapOnBus:0];
   [self.request endAudio];
@@ -813,7 +1461,7 @@ static NSStackView *Row(NSArray<NSView *> *views) {
 }
 
 - (void)speak:(NSString *)text force:(BOOL)force {
-  if (!text.length || (!force && self.speakBox.state != NSControlStateValueOn) || self.listening) return;
+  if (!text.length || (!force && !self.speakToggle.on) || self.listening) return;
   AVSpeechUtterance *u = [AVSpeechUtterance speechUtteranceWithString:text];
   [self.voice speakUtterance:u];
 }
@@ -877,27 +1525,8 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   NSDictionary *s = self.snap;
   NSString *repo = [s[@"repo"] isKindOfClass:NSString.class] ? s[@"repo"] : nil;
   NSString *branch = [s[@"branch"] isKindOfClass:NSString.class] ? s[@"branch"] : nil;
-  self.repoLabel.stringValue = repo ? [NSString stringWithFormat:@"%@  ·  %@", [repo stringByAbbreviatingWithTildeInPath], branch ?: @"?"] : @"No repo picked yet";
-  self.repoButton.title = repo ? @"Change…" : @"Choose repo…";
-
-  NSDictionary *signIn = s[@"sign_in"];
-  for (int i = 0; i < 3; i++) {
-    NSString *a = kAgents[i], *st = signIn[a];
-    NSButton *box = self.agentBoxes[a];
-    BOOL ready = [st isEqual:@"ready"];
-    box.enabled = ready;
-    box.title = st == nil ? [AgentLabel(a) stringByAppendingString:@" (checking…)"]
-              : [st isEqual:@"missing"] ? [AgentLabel(a) stringByAppendingString:@" (not installed)"]
-                                        : AgentLabel(a);
-    self.signInButtons[a].hidden = ![st isEqual:@"signin"];
-  }
-
-  NSArray *models = s[@"gemini_models"];
-  if (self.geminiModel.numberOfItems != (NSInteger)models.count) {
-    [self.geminiModel removeAllItems];
-    [self.geminiModel addItemsWithTitles:models];
-  }
-  [self.geminiModel selectItemWithTitle:s[@"gemini_model"]];
+  (void)branch;
+  [self updateRail];
 
   for (NSView *v in [self.results.arrangedSubviews copy]) [v removeFromSuperview];
   NSArray *jobs = s[@"jobs"];

@@ -18,9 +18,9 @@ fn main() {
     println!("sign-in: {}", snap["sign_in"]);
     println!("repo: {}", engine::set_repo(&dir));
     let ready: Vec<String> = snap["sign_in"].as_object().unwrap().iter().filter(|(_, v)| *v == "ready").map(|(k, _)| k.clone()).collect();
-    let fix = engine::submit(Request { mode: "fix".into(), text: "fix this: add() in add.js subtracts instead of adding".into(), agents: ready.clone(), screen: true });
+    let fix = engine::submit(Request { mode: "fix".into(), text: "fix this: add() in add.js subtracts instead of adding".into(), agents: ready.clone(), screen: true, ..Default::default() });
     println!("fix job: {fix}");
-    let talk = engine::submit(Request { mode: "talk".into(), text: "In one sentence, what does this project do?".into(), agents: vec![ready[0].clone()], screen: false });
+    let talk = engine::submit(Request { mode: "talk".into(), text: "In one sentence, what does this project do?".into(), agents: vec![ready[0].clone()], screen: false, ..Default::default() });
     println!("talk job: {talk}");
     loop {
         thread::sleep(Duration::from_secs(10));
