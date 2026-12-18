@@ -8,6 +8,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <Speech/Speech.h>
 #import "fixcore.h"
+#import "cursors.h"
 
 static NSString *const kAgents[] = {@"claude", @"codex", @"gemini"};
 static NSString *AgentLabel(NSString *a) {
@@ -913,6 +914,8 @@ static NSInteger ScopeIndex(NSString *s) {
 @property NSString *suggestSig;
 @property NSMutableDictionary<NSNumber *, NSString *> *edits, *suggestNotes;
 @property NSMutableDictionary<NSNumber *, NSArray *> *goalAgents;
+@property(strong) ACCursors *cursors;  // agent pointers over code editors
+@property BOOL cursorsBusy;
 @property BOOL snapshotting;  // `--snapshot`: building views for the layout check only
 @property NSStackView *results;
 @property NSScrollView *scroll;
@@ -999,6 +1002,9 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
   [NSTimer scheduledTimerWithTimeInterval:30 target:self selector:@selector(recheckSignIn) userInfo:nil repeats:YES];
   [NSTimer scheduledTimerWithTimeInterval:0.2 target:self selector:@selector(pollTrace) userInfo:nil repeats:YES];
   [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(pollWatch) userInfo:nil repeats:YES];
+  self.cursors = [[ACCursors alloc] init];
+  [NSUserDefaults.standardUserDefaults registerDefaults:@{@"agentCursors" : @YES}];
+  [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(pollCursors) userInfo:nil repeats:YES];
 
   // ⌥Space: show the panel and listen; press again to send.
   EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
@@ -1406,6 +1412,28 @@ static NSView *FlexSpace(void) {
   [self popUp:m under:self.repoPill];
 }
 
+// Agent cursors: once a second, ask the core which file each working agent is on and place
+// its pointer over the editor window showing that file. Logs are read off the main thread.
+- (void)pollCursors {
+  if (self.snapshotting || self.cursorsBusy) return;
+  if (![NSUserDefaults.standardUserDefaults boolForKey:@"agentCursors"]) { [self.cursors hideAll]; return; }
+  self.cursorsBusy = YES;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSDictionary *r = Core(fx_cursors(0));
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self.cursorsBusy = NO;
+      NSArray *c = [r isKindOfClass:NSDictionary.class] ? r[@"cursors"] : nil;
+      if ([NSUserDefaults.standardUserDefaults boolForKey:@"agentCursors"]) [self.cursors apply:[c isKindOfClass:NSArray.class] ? c : @[]];
+    });
+  });
+}
+
+- (void)toggleCursors {
+  NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+  [d setBool:![d boolForKey:@"agentCursors"] forKey:@"agentCursors"];
+  [self pollCursors];
+}
+
 - (void)toggleWatchRepoOnly {
   self.watchRepoOnly = !self.watchRepoOnly;
   self.watchSig = nil;
@@ -1473,6 +1501,11 @@ static NSView *FlexSpace(void) {
     [m addItem:it];
   }
   [m addItem:NSMenuItem.separatorItem];
+  NSMenuItem *curItem = [[NSMenuItem alloc] initWithTitle:@"Agent cursors in editors" action:@selector(toggleCursors) keyEquivalent:@""];
+  curItem.target = self;
+  curItem.toolTip = @"Show a colored pointer over your code editor where each agent is working: Codex white, Claude orange, Gemini multicolor";
+  curItem.state = [NSUserDefaults.standardUserDefaults boolForKey:@"agentCursors"] ? NSControlStateValueOn : NSControlStateValueOff;
+  [m addItem:curItem];
   NSMenuItem *deep = [[NSMenuItem alloc] initWithTitle:@"Deep search" action:@selector(toggleDeep) keyEquivalent:@""];
   deep.target = self;
   deep.toolTip = @"More review rounds and higher effort";

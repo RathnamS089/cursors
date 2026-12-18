@@ -4,6 +4,7 @@
 
 pub mod agents;
 pub mod converse;
+pub mod cursors;
 pub mod engine;
 pub mod freefall;
 pub mod git;
@@ -167,6 +168,17 @@ pub extern "C" fn fx_watch_dismiss(id: u32) {
 #[no_mangle]
 pub extern "C" fn fx_watch_fixture() -> *mut c_char {
     ret(watch::fixture(util::now_ms()))
+}
+
+/// Agent cursors: which file each working agent is on, for the colored pointers the panel
+/// draws over code editors. Reads logs only. `fixture` != 0 returns made-up pointers.
+#[no_mangle]
+pub extern "C" fn fx_cursors(fixture: i32) -> *mut c_char {
+    if fixture != 0 {
+        return ret(cursors::fixture());
+    }
+    let now = util::now_ms();
+    ret(cursors::presences(&watch::sessions(None), now))
 }
 
 #[no_mangle]

@@ -1,0 +1,313 @@
+// Agent cursors: one colored pointer per working agent, drawn in click-through overlay windows
+// over the code editor window that shows the file the agent is on (from fx_cursors).
+// Codex white, Claude orange, Gemini Google's four colors. A ring in another agent's color
+// marks cross-agent work on the same file. Nothing here clicks or types; the overlays ignore
+// the mouse and never take focus.
+//
+// Included once, from main.m (and from the offscreen look check). Self-contained on purpose.
+#pragma once
+#import <Cocoa/Cocoa.h>
+
+static NSColor *ACColor(NSString *hex) {
+  unsigned v = 0;
+  [[NSScanner scannerWithString:[hex stringByReplacingOccurrencesOfString:@"#" withString:@""]] scanHexInt:&v];
+  return [NSColor colorWithSRGBRed:((v >> 16) & 255) / 255.0 green:((v >> 8) & 255) / 255.0 blue:(v & 255) / 255.0 alpha:1];
+}
+
+static NSArray<NSColor *> *ACColors(NSArray *hexes) {
+  NSMutableArray *out = [NSMutableArray array];
+  for (id h in hexes) if ([h isKindOfClass:NSString.class]) [out addObject:ACColor(h)];
+  if (!out.count) [out addObject:NSColor.grayColor];
+  return out;
+}
+
+// Paint a path with one color, or with Google's colors as a diagonal sweep.
+// Several colors as equal pie wedges around `ctr` (use inside a clip): every color shows.
+static void ACWedges(NSArray<NSColor *> *c, NSPoint ctr, CGFloat start) {
+  for (NSUInteger k = 0; k < c.count; k++) {
+    NSBezierPath *w = [NSBezierPath bezierPath];
+    [w moveToPoint:ctr];
+    CGFloat a = start + k * 360.0 / c.count;
+    [w appendBezierPathWithArcWithCenter:ctr radius:60 startAngle:a endAngle:a + 360.0 / c.count];
+    [w closePath];
+    [c[k] setFill];
+    [w fill];
+  }
+}
+
+static void ACFill(NSBezierPath *p, NSArray<NSColor *> *c, CGFloat angle) {
+  if (c.count == 1) {
+    [c[0] setFill];
+    [p fill];
+  } else {
+    [[[NSGradient alloc] initWithColors:c] drawInBezierPath:p angle:angle];
+  }
+}
+
+// The pointer glyph, in a 38pt box (flipped, y down), tip at (9, 9): a rounded arrow with a
+// notched tail and, while the agent is mid-step, three short click rays off the tip.
+static const CGFloat kACTipX = 11, kACTipY = 11, kACGlyph = 38;
+
+static NSBezierPath *ACArrow(void) {
+  NSBezierPath *p = [NSBezierPath bezierPath];
+  [p moveToPoint:NSMakePoint(kACTipX, kACTipY)];
+  [p lineToPoint:NSMakePoint(33, 22)];
+  [p lineToPoint:NSMakePoint(23, 24.6)];
+  [p lineToPoint:NSMakePoint(18.4, 34)];
+  [p closePath];
+  p.lineJoinStyle = NSLineJoinStyleRound;
+  return p;
+}
+
+@interface ACCursorView : NSView
+@property(copy) NSDictionary *info;  // one entry of fx_cursors' "cursors"
++ (NSSize)sizeFor:(NSDictionary *)info;
+@end
+
+@implementation ACCursorView
+- (BOOL)isFlipped { return YES; }
+
++ (NSString *)tagText:(NSDictionary *)i {
+  NSString *t = [NSString stringWithFormat:@"%@ · %@ %@", i[@"name"] ?: @"Agent", i[@"verb"] ?: @"on",
+                                           [i[@"verb"] isEqual:@"running in"] ? (i[@"folder"] ?: i[@"file"]) : i[@"file"]];
+  NSMutableArray *with = [NSMutableArray array];
+  for (NSDictionary *w in i[@"with"]) if (w[@"name"]) [with addObject:w[@"name"]];
+  if (with.count) t = [t stringByAppendingFormat:@"  + %@", [with componentsJoinedByString:@", "]];
+  return t;
+}
+
++ (NSDictionary *)tagAttrs:(NSDictionary *)i {
+  BOOL dark = [i[@"agent"] isEqual:@"codex"];  // white pill, dark text
+  NSShadow *sh = [[NSShadow alloc] init];
+  sh.shadowColor = [NSColor colorWithWhite:0 alpha:dark ? 0 : 0.35];
+  sh.shadowBlurRadius = 1.5;
+  sh.shadowOffset = NSMakeSize(0, -0.5);
+  return @{NSFontAttributeName : [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold],
+           NSForegroundColorAttributeName : dark ? [NSColor colorWithWhite:0.08 alpha:1] : NSColor.whiteColor,
+           NSShadowAttributeName : sh};
+}
+
++ (NSSize)sizeFor:(NSDictionary *)i {
+  NSSize ts = [[self tagText:i] sizeWithAttributes:[self tagAttrs:i]];
+  return NSMakeSize(MAX(kACGlyph, 24 + ceil(ts.width) + 18 + 4), kACGlyph + 22 + 4);
+}
+
+- (void)drawRect:(NSRect)r {
+  NSDictionary *i = self.info;
+  if (!i) return;
+  NSArray<NSColor *> *c = ACColors(i[@"colors"]);
+  BOOL live = [i[@"live"] boolValue];
+  BOOL gem = c.count > 1;
+
+  // Click rays while the agent is mid-step: left, up-left, up.
+  if (live) {
+    CGFloat dirs[3][2] = {{-1, 0.08}, {-0.68, -0.73}, {0.08, -1}};
+    for (int k = 0; k < 3; k++) {
+      NSBezierPath *ray = [NSBezierPath bezierPath];
+      [ray moveToPoint:NSMakePoint(kACTipX + dirs[k][0] * 4.5, kACTipY + dirs[k][1] * 4.5)];
+      [ray lineToPoint:NSMakePoint(kACTipX + dirs[k][0] * 10, kACTipY + dirs[k][1] * 10)];
+      ray.lineCapStyle = NSLineCapStyleRound;
+      ray.lineWidth = 3.4;
+      [[NSColor colorWithWhite:0 alpha:0.45] setStroke];
+      [ray stroke];
+      ray.lineWidth = 2;
+      [(gem ? c[k % c.count] : c[0]) setStroke];
+      [ray stroke];
+    }
+  }
+
+  // The arrow: dark halo for contrast on any theme, then (cross-agent work) an outline in each
+  // other agent's color, then the fill, stroked in the same paint so the corners come out round.
+  NSBezierPath *arrow = ACArrow();
+  NSArray *with = i[@"with"];
+  CGFloat edge = 4.5 + 6 * with.count;
+  arrow.lineWidth = edge + 1.5;
+  [[NSColor colorWithWhite:0 alpha:0.55] setStroke];
+  [arrow stroke];
+  for (NSInteger k = (NSInteger)with.count - 1; k >= 0; k--) {
+    NSArray<NSColor *> *wc = ACColors(with[k][@"colors"]);
+    CGFloat lw = 4.5 + 6 * (k + 1);
+    [NSGraphicsContext saveGraphicsState];
+    CGContextRef cg = NSGraphicsContext.currentContext.CGContext;
+    CGContextSetLineWidth(cg, lw);
+    CGContextSetLineJoin(cg, kCGLineJoinRound);
+    CGContextAddPath(cg, arrow.CGPath);
+    CGContextReplacePathWithStrokedPath(cg);
+    CGContextAddPath(cg, arrow.CGPath);
+    CGContextClip(cg);
+    if (wc.count == 1) { [wc[0] setFill]; NSRectFill(self.bounds); }
+    else ACWedges(wc, NSMakePoint(21, 22), 200);
+    [NSGraphicsContext restoreGraphicsState];
+    // a thin dark line between the rings keeps them apart
+    NSBezierPath *gap = [arrow copy];
+    gap.lineWidth = lw - 6 + 1;
+    [[NSColor colorWithWhite:0 alpha:0.45] setStroke];
+    [gap stroke];
+  }
+  if (gem) {
+    NSBezierPath *fat = [arrow copy];
+    [NSGraphicsContext saveGraphicsState];
+    // Round the gemini corners by filling the outline of a 2.5pt stroke too.
+    CGContextRef cg = NSGraphicsContext.currentContext.CGContext;
+    CGContextSetLineWidth(cg, 2.5);
+    CGContextSetLineJoin(cg, kCGLineJoinRound);
+    CGContextAddPath(cg, fat.CGPath);
+    CGContextReplacePathWithStrokedPath(cg);
+    CGContextAddPath(cg, fat.CGPath);
+    CGContextClip(cg);
+    ACWedges(c, NSMakePoint(21, 22), 200);
+    [NSGraphicsContext restoreGraphicsState];
+  } else {
+    arrow.lineWidth = 2.5;
+    [c[0] set];
+    [arrow fill];
+    [arrow stroke];
+  }
+
+  // Name tag under the tail: "Claude · editing api.ts  + Gemini".
+  NSString *text = [ACCursorView tagText:i];
+  NSDictionary *at = [ACCursorView tagAttrs:i];
+  NSSize ts = [text sizeWithAttributes:at];
+  NSRect pill = NSMakeRect(24, kACGlyph - 2, ceil(ts.width) + 18, 22);
+  NSBezierPath *pp = [NSBezierPath bezierPathWithRoundedRect:pill xRadius:11 yRadius:11];
+  ACFill(pp, c, 0);
+  pp.lineWidth = 1;
+  [[NSColor colorWithWhite:0 alpha:0.25] setStroke];
+  [pp stroke];
+  [text drawAtPoint:NSMakePoint(pill.origin.x + 9, pill.origin.y + (22 - ts.height) / 2) withAttributes:at];
+}
+@end
+
+#pragma mark - Placing the pointers
+
+// Code editors whose windows name the open file in their title.
+static BOOL ACIsEditor(NSString *bundle, NSString *name) {
+  static NSArray *bundles, *names;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    bundles = @[ @"com.microsoft.VSCode", @"com.microsoft.VSCodeInsiders", @"com.vscodium", @"com.todesktop.230313mzl4w4u92",
+                 @"com.exafunction.windsurf", @"dev.zed.Zed", @"dev.zed.Zed-Preview", @"com.apple.dt.Xcode",
+                 @"com.google.antigravity", @"com.sublimetext.4", @"com.panic.Nova", @"com.jetbrains." ];
+    names = @[ @"Code", @"Cursor", @"Windsurf", @"Zed", @"Xcode", @"Antigravity", @"Sublime Text", @"Nova", @"IntelliJ IDEA",
+               @"PyCharm", @"WebStorm", @"GoLand", @"RustRover", @"CLion", @"Android Studio", @"Fleet" ];
+  });
+  for (NSString *b in bundles) if ([bundle hasPrefix:b]) return YES;
+  return [names containsObject:name ?: @""];
+}
+
+// Where one pointer goes: the frontmost editor window whose title names its file (or, failing
+// that, its project folder), at a slot in the editor area. Hidden when another window covers it.
+@interface ACCursors : NSObject
+@property(strong) NSMutableDictionary<NSString *, NSPanel *> *panels;
+- (void)apply:(NSArray *)cursors;
+- (void)hideAll;
+@end
+
+@implementation ACCursors
+- (instancetype)init {
+  if ((self = [super init])) self.panels = [NSMutableDictionary dictionary];
+  return self;
+}
+
+- (NSPanel *)panelFor:(NSString *)agent {
+  NSPanel *p = self.panels[agent];
+  if (p) return p;
+  p = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 40, 40)
+                                 styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                   backing:NSBackingStoreBuffered
+                                     defer:YES];
+  p.opaque = NO;
+  p.backgroundColor = NSColor.clearColor;
+  p.hasShadow = NO;
+  p.ignoresMouseEvents = YES;
+  p.level = NSStatusWindowLevel;
+  p.hidesOnDeactivate = NO;
+  p.releasedWhenClosed = NO;
+  p.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
+                         NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
+  p.contentView = [[ACCursorView alloc] initWithFrame:NSMakeRect(0, 0, 40, 40)];
+  self.panels[agent] = p;
+  return p;
+}
+
+- (void)hideAll {
+  for (NSPanel *p in self.panels.allValues) [p orderOut:nil];
+}
+
+// Editor windows on screen, front to back: { bounds (CG, top-left origin), title, pid }.
+// Also returns every normal window, for the "is it covered" check.
+static NSArray *ACWindows(NSArray **allOut) {
+  NSMutableArray *eds = [NSMutableArray array], *all = [NSMutableArray array];
+  CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+  pid_t me = NSProcessInfo.processInfo.processIdentifier;
+  for (NSDictionary *w in (__bridge NSArray *)list) {
+    if ([w[(id)kCGWindowLayer] intValue] != 0) continue;
+    pid_t pid = [w[(id)kCGWindowOwnerPID] intValue];
+    if (pid == me) continue;
+    CGRect b;
+    if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &b) || b.size.width < 200) continue;
+    NSDictionary *e = @{@"b" : [NSValue valueWithRect:NSRectFromCGRect(b)], @"pid" : @(pid),
+                        @"title" : [w[(id)kCGWindowName] isKindOfClass:NSString.class] ? w[(id)kCGWindowName] : @""};
+    [all addObject:e];
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (ACIsEditor(app.bundleIdentifier, app.localizedName ?: w[(id)kCGWindowOwnerName])) [eds addObject:e];
+  }
+  if (list) CFRelease(list);
+  if (allOut) *allOut = all;
+  return eds;
+}
+
+static BOOL ACTitleHas(NSString *title, NSString *word) {
+  return word.length && [title rangeOfString:word options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+- (void)apply:(NSArray *)cursors {
+  NSArray *all = nil;
+  NSArray *eds = ACWindows(&all);
+  CGFloat primaryH = NSScreen.screens.firstObject.frame.size.height;
+  NSMutableSet *shown = [NSMutableSet set];
+  NSMutableDictionary<NSValue *, NSNumber *> *slots = [NSMutableDictionary dictionary];
+
+  for (NSDictionary *c in cursors) {
+    NSString *agent = c[@"agent"];
+    if (![agent isKindOfClass:NSString.class]) continue;
+    BOOL dir = [c[@"verb"] isEqual:@"running in"];
+    NSDictionary *win = nil;
+    if (!dir) for (NSDictionary *e in eds) if (ACTitleHas(e[@"title"], c[@"file"])) { win = e; break; }
+    if (!win) for (NSDictionary *e in eds) if (ACTitleHas(e[@"title"], c[@"folder"])) { win = e; break; }
+    if (!win) continue;
+
+    NSRect b = [win[@"b"] rectValue];  // top-left origin
+    int slot = [slots[win[@"b"]] intValue];
+    slots[win[@"b"]] = @(slot + 1);
+    NSPoint tipCG = NSMakePoint(b.origin.x + b.size.width * 0.42, b.origin.y + MIN(120, b.size.height * 0.25) + slot * 52);
+    if (tipCG.y > NSMaxY(b) - 40) continue;
+
+    // Covered? The first normal window under the tip, front to back, must be this one.
+    NSDictionary *top = nil;
+    for (NSDictionary *e in all) if (NSPointInRect(tipCG, [e[@"b"] rectValue])) { top = e; break; }
+    if (top != win) continue;
+
+    NSPanel *p = [self panelFor:agent];
+    ACCursorView *v = (ACCursorView *)p.contentView;
+    NSSize sz = [ACCursorView sizeFor:c];
+    NSPoint tip = NSMakePoint(tipCG.x, primaryH - tipCG.y);  // to Cocoa, bottom-left origin
+    NSRect f = NSMakeRect(round(tip.x - kACTipX), round(tip.y - (sz.height - kACTipY)), sz.width, sz.height);
+    if (![v.info isEqual:c]) {
+      v.info = c;
+      v.needsDisplay = YES;
+    }
+    if (p.isVisible && !NSEqualRects(p.frame, f)) {
+      [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.35;
+        [p.animator setFrame:f display:YES];
+      }];
+    } else if (!p.isVisible) {
+      [p setFrame:f display:YES];
+      [p orderFrontRegardless];
+    }
+    [shown addObject:agent];
+  }
+  for (NSString *a in self.panels) if (![shown containsObject:a]) [self.panels[a] orderOut:nil];
+}
+@end
