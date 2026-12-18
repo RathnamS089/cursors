@@ -3,6 +3,10 @@
 CARGO ?= $(HOME)/.cargo/bin/cargo
 APP := build/Halo.app
 CORE := target/release/libfixcore.a
+# Sign with a real identity when there is one, so macOS keeps Screen Recording and Accessibility
+# across rebuilds (an ad-hoc signature changes with every build and loses them). Override with
+# SIGN_ID=... ; "-" signs ad hoc.
+SIGN_ID ?= $(shell security find-identity -v -p codesigning 2>/dev/null | grep -m1 -E '"(Apple Development|Developer ID Application|Halo Dev)' | awk '{print $$2}')
 FRAMEWORKS := -framework Cocoa -framework QuartzCore -framework Speech -framework AVFoundation -framework Carbon
 
 .PHONY: app core install run test clean snapshot check
@@ -17,7 +21,7 @@ $(APP): core shell/main.m shell/fixcore.h shell/cursors.h shell/Info.plist
 	clang -O2 -fobjc-arc -Wall -mmacosx-version-min=14.0 shell/main.m $(CORE) $(FRAMEWORKS) -o "$(APP)/Contents/MacOS/Halo"
 	cp shell/Info.plist "$(APP)/Contents/Info.plist"
 	[ ! -f shell/AppIcon.icns ] || cp shell/AppIcon.icns "$(APP)/Contents/Resources/"
-	codesign --force --sign - "$(APP)"
+	codesign --force --sign "$(if $(SIGN_ID),$(SIGN_ID),-)" "$(APP)"
 
 install: app
 	mkdir -p "$(HOME)/Applications"
