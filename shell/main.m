@@ -1131,6 +1131,9 @@ static NSView *FlexSpace(void) {
                                             backing:NSBackingStoreBuffered
                                               defer:NO];
   self.panel.level = NSFloatingWindowLevel;
+  // Panels hide when their app loses focus by default, so switching to another app (System
+  // Settings to allow a permission, the agent you're watching) made Halo vanish. Stay put.
+  self.panel.hidesOnDeactivate = NO;
   self.panel.opaque = NO;
   self.panel.backgroundColor = NSColor.clearColor;
   self.panel.hasShadow = YES;
@@ -2404,6 +2407,7 @@ static int CheckEdit(App *app) {
   };
 
   check(@"panel can become key", app.panel.canBecomeKeyWindow);
+  check(@"panel stays when Halo loses focus", !app.panel.hidesOnDeactivate);
   check(@"composer has focus", app.panel.firstResponder == tv);
   check(@"Edit menu has Undo Redo Cut Copy Paste Select All",
         [[[NSApp.mainMenu itemWithTitle:@""] submenu] isKindOfClass:NSMenu.class] || [NSApp.mainMenu numberOfItems] == 2);
