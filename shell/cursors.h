@@ -374,6 +374,11 @@ static double ACIdle(void) {
     NSDictionary *win = nil;
     if (!dir) for (NSDictionary *e in eds) if (ACTitleHas(e[@"title"], c[@"file"])) { win = e; break; }
     if (!win) for (NSDictionary *e in eds) if (ACTitleHas(e[@"title"], c[@"folder"])) { win = e; break; }
+    // Some editors (Antigravity) title the window after a conversation, not the file: then the
+    // pointer goes on the frontmost editor window, if an editor is the app in front.
+    if (!win)
+      for (NSDictionary *e in eds)
+        if ([e[@"pid"] intValue] == NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier) { win = e; break; }
     if (!win) continue;
 
     NSRect b = [win[@"b"] rectValue];  // top-left origin
