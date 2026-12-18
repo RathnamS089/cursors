@@ -1,0 +1,18 @@
+[package]
+name = "fixcore"
+version = "0.1.0"
+edition = "2021"
+description = "Fix This core: runs Claude Code, Codex and Gemini (agy) on a bug you point at, each on its own branch"
+license = "MIT"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+
+[profile.release]
+opt-level = 3
+lto = true

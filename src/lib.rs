@@ -1,0 +1,98 @@
+//! Fix This core, called from the Objective-C shell through a small C interface.
+//! Every function takes and returns UTF-8 C strings; JSON in, JSON out.
+//! Strings returned to C must be freed with `fx_free`.
+
+pub mod agents;
+pub mod engine;
+pub mod freefall;
+pub mod git;
+pub mod trace;
+pub mod util;
+
+use serde_json::{json, Value};
+use std::ffi::{c_char, CStr, CString};
+
+fn arg(p: *const c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+fn ret(v: Value) -> *mut c_char {
+    CString::new(v.to_string()).unwrap_or_default().into_raw()
+}
+
+/// Load the config and start the sign-in checks. Returns the first snapshot.
+#[no_mangle]
+pub extern "C" fn fx_init() -> *mut c_char {
+    engine::refresh_sign_in();
+    ret(engine::snapshot())
+}
+
+/// Everything the panel shows: repo, sign-ins, jobs and their runs, and a version that
+/// changes whenever anything does.
+#[no_mangle]
+pub extern "C" fn fx_snapshot() -> *mut c_char {
+    ret(engine::snapshot())
+}
+
+#[no_mangle]
+pub extern "C" fn fx_set_repo(path: *const c_char) -> *mut c_char {
+    ret(engine::set_repo(&arg(path)))
+}
+
+#[no_mangle]
+pub extern "C" fn fx_set_gemini_model(model: *const c_char) {
+    engine::set_gemini_model(&arg(model));
+}
+
+/// `{ "mode": "fix" | "talk", "text": "...", "agents": ["claude", ...], "screen": true }`.
+/// Blocks while the screenshot is taken; call it off the main thread.
+#[no_mangle]
+pub extern "C" fn fx_submit(request: *const c_char) -> *mut c_char {
+    match serde_json::from_str::<engine::Request>(&arg(request)) {
+        Ok(r) => ret(engine::submit(r)),
+        Err(e) => ret(json!({ "ok": false, "error": format!("bad request: {e}") })),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fx_accept(job: *const c_char, agent: *const c_char) -> *mut c_char {
+    ret(engine::accept(&arg(job), &arg(agent)))
+}
+
+#[no_mangle]
+pub extern "C" fn fx_discard(job: *const c_char, agent: *const c_char) -> *mut c_char {
+    ret(engine::discard(&arg(job), &arg(agent)))
+}
+
+#[no_mangle]
+pub extern "C" fn fx_refresh_sign_in() {
+    engine::refresh_sign_in();
+}
+
+/// The Terminal command that signs `agent` in through its own browser login.
+#[no_mangle]
+pub extern "C" fn fx_login_command(agent: *const c_char) -> *mut c_char {
+    CString::new(agents::login_command(&arg(agent))).unwrap_or_default().into_raw()
+}
+
+#[no_mangle]
+pub extern "C" fn fx_clear_talk() {
+    engine::clear_talk();
+}
+
+/// The newest fix run's trace: `{ run_id, now_ms, running, agents, all_three_started, spans }`.
+/// Each span is `{ id, parent_id, label, kind, status, start_ms, end_ms, detail, attempt }`.
+#[no_mangle]
+pub extern "C" fn fx_trace() -> *mut c_char {
+    ret(engine::trace_json())
+}
+
+#[no_mangle]
+pub extern "C" fn fx_free(s: *mut c_char) {
+    if !s.is_null() {
+        unsafe { drop(CString::from_raw(s)) };
+    }
+}
