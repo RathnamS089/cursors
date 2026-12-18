@@ -7,6 +7,8 @@ pub mod engine;
 pub mod freefall;
 pub mod git;
 pub mod help;
+#[cfg(test)]
+mod realtest;
 pub mod trace;
 pub mod util;
 pub mod watch;
@@ -123,7 +125,8 @@ pub extern "C" fn fx_watch_screen(front: *const c_char) -> *mut c_char {
     if v["screen_ok"].as_bool() == Some(false) {
         return ret(help::no_permission());
     }
-    ret(help::tick(f, watch::recent(util::now_ms())))
+    let now = util::now_ms();
+    ret(help::tick(f, watch::recent(now), watch::working(now)))
 }
 
 /// Send, from a click only: `{ "text": "...", "agents": ["codex"], "suggestion": 3 }`.

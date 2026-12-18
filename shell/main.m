@@ -1886,6 +1886,15 @@ static NSString *Names(NSArray *paths) {
   [sig addObject:goals];
   NSString *screenNote = [w[@"screen"][@"note"] isKindOfClass:NSString.class] ? w[@"screen"][@"note"] : nil;
   [sig addObject:screenNote ?: @""];
+  // The gate: Watch looks only while an agent's task is running.
+  NSDictionary *gate = [w[@"gate"] isKindOfClass:NSDictionary.class] ? w[@"gate"] : @{};
+  BOOL watching = [gate[@"watching"] boolValue];
+  NSMutableArray *who = [NSMutableArray array];
+  for (NSString *g in gate[@"agents"] ?: @[]) [who addObject:AgentLabel(g)];
+  NSString *gateText = watching
+      ? [NSString stringWithFormat:@"● Watching %@ · stops when the task is done or quiet for %@ min", [who componentsJoinedByString:@", "], gate[@"idle_mins"] ?: @3]
+      : @"Paused · no agent task running. Watch starts again with the next task.";
+  [sig addObject:gateText];
   [self renderSuggestions:w[@"suggestions"] ?: @[]];
   NSString *signature = [sig description];
   if ([signature isEqual:self.watchSig]) return;
@@ -1962,7 +1971,10 @@ static NSString *Names(NSArray *paths) {
                                                                     : @"AGENTS · FROM THEIR SESSION LOGS, READ-ONLY", 10, NSFontWeightSemibold, 0.55);
   aTitle.selectable = NO;
   [av addObject:aTitle];
-  if (screenNote) {
+  NSTextField *gl = Line(gateText, 11, NSFontWeightSemibold, 1);
+  gl.textColor = watching ? Hex(0x69F0AE, 1) : [NSColor colorWithWhite:1 alpha:0.6];
+  [av addObject:gl];
+  if (screenNote && watching) {
     NSTextField *sn = Line(screenNote, 11, NSFontWeightRegular, 0.6);
     [av addObject:sn];
   }

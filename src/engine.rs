@@ -27,6 +27,13 @@ pub struct Config {
     /// Watch: seconds between screen checks through Freefall (0 turns them off).
     #[serde(default = "default_screen_secs")]
     pub watch_screen_secs: u64,
+    /// Watch pauses when an agent's log has not moved for this many minutes.
+    #[serde(default = "default_idle_mins")]
+    pub watch_idle_mins: u64,
+}
+
+fn default_idle_mins() -> u64 {
+    3
 }
 
 fn default_screen_secs() -> u64 {
@@ -154,7 +161,7 @@ fn load_config() -> Config {
     let mut c: Config = std::fs::read_to_string(config_file())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| Config { watch_screen_secs: default_screen_secs(), ..Default::default() });
+        .unwrap_or_else(|| Config { watch_screen_secs: default_screen_secs(), watch_idle_mins: default_idle_mins(), ..Default::default() });
     if c.gemini_models.is_empty() {
         c.gemini_models = agents::DEFAULT_GEMINI_MODELS.iter().map(|s| s.to_string()).collect();
     }
@@ -589,6 +596,10 @@ pub fn snapshot() -> Value {
         "freefall": freefall::freefall_bin().is_some(),
         "jobs": e.jobs,
     })
+}
+
+pub fn watch_idle_mins() -> u64 {
+    engine().lock().unwrap().config.watch_idle_mins
 }
 
 pub fn watch_screen_secs() -> u64 {

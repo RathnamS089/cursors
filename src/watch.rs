@@ -838,15 +838,99 @@ fn state(s: &Session, now: u128) -> (String, Option<String>) {
     (st, stuck)
 }
 
+// ---------------------------------------------------------------- The gate
+
+/// Watch looks (screen checks, new steps) only while development is happening: the agent's
+/// host is open (its CLI is running, or Antigravity / the Claude app / an IDE that runs it) and
+/// its task is in progress (its log moved in the last `idle_ms`, or a step it started is still
+/// open). A finished turn (Codex task_complete, Claude end_turn, Gemini DONE), a quiet log or a
+/// closed host pauses it; the next task's first log line resumes it.
+pub fn active(s: &Session, now: u128, idle_ms: u128, host_open: bool) -> bool {
+    if !host_open || s.idle {
+        return false;
+    }
+    let since = now.saturating_sub(s.last_event);
+    let open = s.steps.iter().any(|st| st.end.is_none() && st.kind != "think");
+    since < idle_ms || (open && since < GONE_MS)
+}
+
+/// Which agents' hosts are open, from the process list (`ps -axo command=`).
+pub fn hosts_from(ps: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for line in ps.lines() {
+        let l = line.trim();
+        let argv0 = l.split_whitespace().next().unwrap_or("");
+        let name = argv0.rsplit('/').next().unwrap_or("").to_lowercase();
+        let args = l.to_lowercase();
+        // Node CLIs show up as `node /path/to/codex ...`; look at the script too.
+        let script = l.split_whitespace().nth(1).map(|a| a.rsplit('/').next().unwrap_or("").to_lowercase()).unwrap_or_default();
+        let is = |w: &str| name == w || ((name == "node" || name == "bun") && script == w);
+        if is("codex") || args.contains("@openai/codex") || args.contains("codex app-server") {
+            out.insert("codex".to_string());
+        }
+        if is("claude") || args.contains("@anthropic-ai/claude-code") || args.contains("claude.app/contents/macos/claude") {
+            out.insert("claude".to_string());
+        }
+        if is("gemini") || is("agy") || args.contains("@google/gemini-cli") || args.contains("antigravity.app/contents/macos") {
+            out.insert("gemini".to_string());
+        }
+    }
+    out
+}
+
+/// The open hosts right now (the process list, read at most every 5 seconds).
+pub fn hosts() -> HashSet<String> {
+    static C: OnceLock<Mutex<(u128, HashSet<String>)>> = OnceLock::new();
+    let c = C.get_or_init(|| Mutex::new((0, HashSet::new())));
+    let now = crate::util::now_ms();
+    let mut g = c.lock().unwrap();
+    if now.saturating_sub(g.0) > 5000 {
+        let ps = std::process::Command::new("/bin/ps").args(["-axo", "command="]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+        *g = (now, hosts_from(&ps));
+    }
+    g.1.clone()
+}
+
+fn idle_ms() -> u128 {
+    crate::engine::watch_idle_mins().max(1) as u128 * 60_000
+}
+
+/// Agents with a task in progress right now (what the screen may look at).
+pub fn working(now: u128) -> Vec<String> {
+    let h = hosts();
+    sessions(None).into_iter().filter(|s| active(s, now, idle_ms(), h.contains(&s.agent))).map(|s| s.agent).collect()
+}
+
 /// Everything Watch shows: a trace in the timeline's format (one root span per agent lane,
 /// steps under it, each step marked same/different) and per-agent stats.
 pub fn snapshot(repo: Option<&str>, now: u128) -> Value {
     let mut sessions: Vec<Session> = sessions(repo).into_iter().filter(|s| now.saturating_sub(s.last_event) < 24 * 60 * 60 * 1000).collect();
     let note = crate::help::merge_screen(&mut sessions, now);
+    let h = hosts();
+    let on: Vec<String> = sessions.iter().filter(|s| s.agent != "claude-app" && active(s, now, idle_ms(), h.contains(&s.agent))).map(|s| s.agent.clone()).collect();
+    for s in sessions.iter_mut() {
+        if !crate::help::allowed(&s.agent, &on) {
+            s.screen_wait = false; // a prompt seen during a finished task is not waiting any more
+        }
+    }
     let mut v = build(&sessions, &current_goals(), now);
+    add_gate(&mut v, &on, &h);
     crate::help::consider(&v);
     add_help(&mut v, note);
     v
+}
+
+/// Watching or paused, overall and per agent (`host_open`, `watching`).
+pub fn add_gate(v: &mut Value, on: &[String], hosts: &HashSet<String>) {
+    if let Some(agents) = v["agents"].as_array_mut() {
+        for a in agents {
+            let name = a["agent"].as_str().unwrap_or("").to_string();
+            let key = if name == "claude-app" { "claude".to_string() } else { name.clone() };
+            a["watching"] = json!(on.contains(&key));
+            a["host_open"] = json!(hosts.contains(&key));
+        }
+    }
+    v["gate"] = json!({ "watching": !on.is_empty(), "agents": on, "idle_mins": crate::engine::watch_idle_mins() });
 }
 
 /// Agents whose logs moved in the last two minutes, newest first (for telling which terminal
@@ -1091,6 +1175,9 @@ pub fn fixture(now: u128) -> Value {
         }
     }
     v["screen"] = json!({ "note": null, "interval_s": 5 });
+    let on = vec!["codex".to_string(), "claude".to_string()];
+    let hosts: HashSet<String> = ["codex", "claude", "gemini"].iter().map(|s| s.to_string()).collect();
+    add_gate(&mut v, &on, &hosts);
     v
 }
 
@@ -1110,6 +1197,27 @@ mod tests {
         assert_eq!(parse_time("1970-01-01T05:30:00+05:30"), Some(0));
         assert_eq!(parse_time("1970-01-01T00:00:00.25Z"), Some(250));
         assert!(parse_time(T).is_some());
+    }
+
+    #[test]
+    fn gate_follows_the_task() {
+        let mut s = Session { agent: "codex".into(), last_event: 1_000_000, ..Default::default() };
+        assert!(active(&s, 1_000_000 + 60_000, 180_000, true), "working");
+        assert!(!active(&s, 1_000_000 + 60_000, 180_000, false), "host closed");
+        assert!(!active(&s, 1_000_000 + 200_000, 180_000, true), "quiet past the idle time");
+        s.steps.push(Step { kind: "command", start: 1_000_000, end: None, ..Default::default() });
+        assert!(active(&s, 1_000_000 + 200_000, 180_000, true), "a long command is still running");
+        s.idle = true;
+        assert!(!active(&s, 1_000_000 + 1_000, 180_000, true), "task done");
+    }
+
+    #[test]
+    fn hosts_from_the_process_list() {
+        let ps = "/usr/local/bin/codex\nnode /opt/homebrew/bin/gemini -p x\n/Applications/Antigravity.app/Contents/MacOS/Electron\n/usr/bin/vim notes.txt\n";
+        let h = hosts_from(ps);
+        assert!(h.contains("codex") && h.contains("gemini") && !h.contains("claude"));
+        assert!(hosts_from("/Users/x/.local/bin/claude --resume\n").contains("claude"));
+        assert!(hosts_from("/bin/zsh -c echo codex-notes\n").is_empty());
     }
 
     #[test]
