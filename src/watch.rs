@@ -170,6 +170,29 @@ fn is_test(cmd: &str) -> bool {
         .any(|t| c.contains(t))
 }
 
+/// What a command does, for its label: without a leading `cd DIR &&` (or `;`) and without
+/// `VAR=value` prefixes ("PYTHONDONTWRITEBYTECODE=1 python3 -m unittest" → "python3 -m unittest").
+pub fn cmd_label(cmd: &str) -> String {
+    let mut c = cmd.trim();
+    loop {
+        if let Some(r) = c.strip_prefix("cd ") {
+            if let Some(p) = r.find("&&").or_else(|| r.find(';')) {
+                c = r[p..].trim_start_matches("&&").trim_start_matches(';').trim_start();
+                continue;
+            }
+        }
+        let first = c.split_whitespace().next().unwrap_or("");
+        if let Some((k, _)) = first.split_once('=') {
+            if !k.is_empty() && k.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_') {
+                c = c[first.len()..].trim_start();
+                continue;
+            }
+        }
+        break;
+    }
+    if c.is_empty() { cmd.trim().to_string() } else { c.to_string() }
+}
+
 fn norm(cmd: &str) -> String {
     cmd.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -268,7 +291,7 @@ fn tool_step(name: &str, input: &Value, at: u128, call: Option<String>) -> Step 
     if matches!(lname.as_str(), "bash" | "shell" | "exec_command" | "run_command" | "run_shell_command" | "local_shell") || (cmd.is_some() && file.is_none()) {
         let c = cmd.unwrap_or_default();
         st.kind = "command";
-        st.label = short(&c, 40);
+        st.label = short(&cmd_label(&c), 40);
         st.key = Some(norm(&c));
     } else if lname.contains("edit") || lname.contains("write") || lname == "apply_patch" || lname == "replace" {
         if let Some(f) = file {
@@ -390,6 +413,19 @@ fn codex_script(input: &str) -> (Vec<String>, Vec<String>) {
                 }
             }
             cmds.push(out);
+        }
+    }
+    if cmds.is_empty() && input.contains("exec_command") {
+        // A batch: `["cat a", "cat b"].map(cmd => tools.exec_command({cmd}))`.
+        if let Some(open) = input.find("[\"").or_else(|| input.find("['")) {
+            let body = &input[open + 1..];
+            let end = body.find(']').unwrap_or(body.len());
+            for part in body[..end].split(',') {
+                let t = part.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+                if !t.is_empty() {
+                    cmds.push(t.replace("\\n", " "));
+                }
+            }
         }
     }
     let mut files = Vec::new();
@@ -615,10 +651,33 @@ fn tail(p: &Path) -> String {
 }
 
 pub fn parse(agent: &str, text: &str) -> Session {
-    match agent {
+    let mut s = match agent {
         "claude" => parse_claude(text),
         "codex" => parse_codex(text),
         _ => parse_gemini(text),
+    };
+    relative_files(&mut s);
+    s
+}
+
+/// Files under the session's folder, as paths from that folder, so agents that log
+/// `/work/app/src/a.ts` and `src/a.ts` are seen editing the same file.
+fn relative_files(s: &mut Session) {
+    if s.cwd.is_none() {
+        // Gemini's log names no folder: use the git repo that holds the files it edited.
+        let first = s.steps.iter().filter(|st| st.kind == "edit").filter_map(|st| st.key.clone()).find(|k| k.starts_with('/'));
+        s.cwd = first.and_then(|f| Path::new(&f).ancestors().skip(1).find(|d| d.join(".git").exists()).map(|d| d.to_string_lossy().to_string()));
+    }
+    let Some(cwd) = s.cwd.clone() else { return };
+    let root = format!("{}/", cwd.trim_end_matches('/'));
+    let rel = |f: &str| f.strip_prefix(&root).map(|r| r.to_string()).unwrap_or_else(|| f.to_string());
+    for st in s.steps.iter_mut().filter(|st| st.kind == "edit") {
+        if let Some(k) = st.key.as_mut() {
+            *k = rel(k);
+        }
+    }
+    for f in s.files.iter_mut() {
+        *f = rel(f);
     }
 }
 
@@ -800,7 +859,7 @@ fn key_id(kind: &str, k: &str) -> String {
         let parts: Vec<&str> = k.trim_end_matches('/').rsplit('/').take(2).collect();
         format!("file:{}", parts.into_iter().rev().collect::<Vec<_>>().join("/"))
     } else {
-        format!("cmd:{}", norm(k))
+        format!("cmd:{}", norm(&cmd_label(k)))
     }
 }
 
@@ -1209,6 +1268,32 @@ mod tests {
         assert!(active(&s, 1_000_000 + 200_000, 180_000, true), "a long command is still running");
         s.idle = true;
         assert!(!active(&s, 1_000_000 + 1_000, 180_000, true), "task done");
+    }
+
+    #[test]
+    fn command_labels_and_codex_batches() {
+        assert_eq!(cmd_label("PYTHONDONTWRITEBYTECODE=1 python3 -m unittest"), "python3 -m unittest");
+        assert_eq!(cmd_label("cd /tmp/x && CI=1 npm test"), "npm test");
+        assert_eq!(cmd_label("cd sub; ls"), "ls");
+        assert_eq!(cmd_label("echo a=b"), "echo a=b");
+        let (c, f) = codex_script(r#"await Promise.allSettled(["cat a.py","cat b.py","ls"].map(cmd => tools.exec_command({cmd})))"#);
+        assert_eq!(c, vec!["cat a.py", "cat b.py", "ls"]);
+        assert!(f.is_empty());
+    }
+
+    #[test]
+    fn same_command_and_file_across_folders() {
+        let mut a = Session { agent: "codex".into(), cwd: Some("/w/one".into()), ..Default::default() };
+        a.steps.push(Step { kind: "edit", key: Some("slugify.py".into()), start: 1, ..Default::default() });
+        a.steps.push(Step { kind: "command", key: Some("PYTHONDONTWRITEBYTECODE=1 python3 -m unittest".into()), start: 2, ..Default::default() });
+        let mut b = Session { agent: "gemini".into(), cwd: Some("/w/two".into()), ..Default::default() };
+        b.steps.push(Step { kind: "edit", key: Some("/w/two/slugify.py".into()), start: 1, ..Default::default() });
+        b.steps.push(Step { kind: "command", key: Some("python3 -m unittest".into()), start: 2, ..Default::default() });
+        relative_files(&mut a);
+        relative_files(&mut b);
+        let m = matches(&[a, b]);
+        assert_eq!(m[0], vec![Some("same"), Some("same")]);
+        assert_eq!(m[1], vec![Some("same"), Some("same")]);
     }
 
     #[test]
