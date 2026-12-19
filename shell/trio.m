@@ -1458,13 +1458,15 @@ static NSString *TResolveRepoFromWindowTitle(NSString *title) {
   if (!title.length) return nil;
   NSFileManager *fm = NSFileManager.defaultManager;
   NSString *home = NSHomeDirectory();
-  NSArray<NSString *> *roots = @[
+  NSString *cwdParent = [fm.currentDirectoryPath stringByDeletingLastPathComponent];
+  NSMutableArray<NSString *> *roots = [@[
     [home stringByAppendingPathComponent:@"Agent-dock"],
     [home stringByAppendingPathComponent:@"Desktop"],
     [home stringByAppendingPathComponent:@"Documents"],
     [home stringByAppendingPathComponent:@"Projects"],
     home
-  ];
+  ] mutableCopy];
+  if (cwdParent.length && ![roots containsObject:cwdParent]) [roots insertObject:cwdParent atIndex:0];
   // Extract bracketed path like "[~/Agent-dock/cpp-to-rust-bench]" (JetBrains) first.
   NSRange lb = [title rangeOfString:@"["];
   NSRange rb = [title rangeOfString:@"]"];
@@ -4093,11 +4095,18 @@ static int TSelfTest(void) {
     TCHECK("zeus guard blocks zeus", TIsZeusRepo(@"/Users/dev/zeus/app"));
     TCHECK("zeus guard allows bench", !TIsZeusRepo(@"/Users/dev/Agent-dock/cpp-to-rust-bench"));
 
-    // Window-title workspace auto-detection (VS Code & JetBrains)
-    NSString *detVS = TResolveRepoFromWindowTitle(@"lib.rs — cpp-to-rust-bench — Visual Studio Code");
-    TCHECK("auto-detects cpp-to-rust-bench from VS Code title", [detVS.lastPathComponent isEqual:@"cpp-to-rust-bench"]);
-    NSString *detJB = TResolveRepoFromWindowTitle(@"cpp-to-rust-bench [~/Agent-dock/cpp-to-rust-bench] - lib.rs");
-    TCHECK("auto-detects repo from JetBrains title", [detJB.lastPathComponent isEqual:@"cpp-to-rust-bench"]);
+    // Window-title workspace auto-detection (VS Code & JetBrains; machine-independent)
+    NSString *cwdRepo = NSFileManager.defaultManager.currentDirectoryPath;
+    NSString *cwdName = cwdRepo.lastPathComponent;
+    NSString *vsTitle = [NSString stringWithFormat:@"lib.rs — %@ — Visual Studio Code", cwdName];
+    NSString *detVS = TResolveRepoFromWindowTitle(vsTitle);
+    TCHECK("auto-detects workspace repo from VS Code title", [detVS.lastPathComponent isEqual:cwdName]);
+    NSString *jbDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"halo-jb-repo-%d", getpid()]];
+    [NSFileManager.defaultManager createDirectoryAtPath:jbDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *jbTitle = [NSString stringWithFormat:@"%@ [%@] - lib.rs", jbDir.lastPathComponent, jbDir];
+    NSString *detJB = TResolveRepoFromWindowTitle(jbTitle);
+    TCHECK("auto-detects repo from JetBrains title", [detJB isEqual:jbDir]);
+    [NSFileManager.defaultManager removeItemAtPath:jbDir error:nil];
     TCHECK("auto-detect skips Zeus", TResolveRepoFromWindowTitle(@"main.rs — zeus — Code") == nil);
 
     // Distant checklist text > 90pt above options must NOT falsely trigger Safety Rule 1
