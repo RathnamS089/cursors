@@ -1,11 +1,24 @@
 //! Git: one worktree and branch per fix, kept outside the person's repo in ~/.halo/worktrees.
 
-use crate::util::{state_dir, sub_dir};
+use crate::util::{find_on_path, hide_console, state_dir, sub_dir};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn git_cmd() -> Command {
+    let bin = if cfg!(windows) {
+        find_on_path("git").unwrap_or_else(|| PathBuf::from("git"))
+    } else if Path::new("/usr/bin/git").is_file() {
+        PathBuf::from("/usr/bin/git")
+    } else {
+        find_on_path("git").unwrap_or_else(|| PathBuf::from("git"))
+    };
+    let mut c = Command::new(bin);
+    hide_console(&mut c);
+    c
+}
+
 pub fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("/usr/bin/git")
+    let out = git_cmd()
         .args(args)
         .current_dir(cwd)
         .output()
@@ -20,7 +33,7 @@ pub fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
 /// Like `git`, but preserves exact raw stdout (critical for unified diffs so `git apply`
 /// never fails with "corrupt patch" from trimmed trailing newlines or blank context lines).
 pub fn git_raw(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("/usr/bin/git")
+    let out = git_cmd()
         .args(args)
         .current_dir(cwd)
         .output()

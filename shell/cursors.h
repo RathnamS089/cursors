@@ -258,7 +258,17 @@ static void ACDrawCrown(void) {
 #pragma mark - Placing the pointers
 
 // Strictly code editors only (cursors stay inside code editors and never monitor other apps/tabs).
-// Supports VS Code, Antigravity, JetBrains IDEs, Zed, Cursor, Grok IDE, Windsurf, Xcode, Sublime, Nova, etc.
+// Supports VS Code, standalone Antigravity IDE, JetBrains IDEs, Zed, Cursor, Grok IDE, Windsurf,
+// Xcode, Sublime, Nova, etc. Explicitly excludes standalone chat apps (Antigravity App 2.x, Grok chat).
+static BOOL ACIsAntigravityChatBundleURL(NSURL *bundleURL) {
+  if (!bundleURL.path.length) return NO;
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *res = [bundleURL.path stringByAppendingPathComponent:@"Contents/Resources"];
+  BOOL hasVSCodeProduct = [fm fileExistsAtPath:[res stringByAppendingPathComponent:@"app/product.json"]];
+  BOOL hasDesktopAsar = [fm fileExistsAtPath:[res stringByAppendingPathComponent:@"app.asar"]];
+  return hasDesktopAsar && !hasVSCodeProduct;
+}
+
 static BOOL ACIsEditor(NSString *bundle, NSString *name) {
   static NSArray *bundles, *names;
   static dispatch_once_t once;
@@ -268,11 +278,11 @@ static BOOL ACIsEditor(NSString *bundle, NSString *name) {
                  @"com.exafunction.windsurf", @"dev.zed.Zed", @"dev.zed.Zed-Preview",
                  @"com.apple.dt.Xcode", @"com.google.antigravity", @"com.google.android.studio",
                  @"com.sublimetext.4", @"com.sublimetext.3", @"com.panic.Nova",
-                 @"com.jetbrains.", @"ai.x.grok", @"com.xai.grok", @"com.grok.",
+                 @"com.jetbrains.", @"ai.x.grok.ide", @"com.xai.grok.ide", @"com.grok.ide",
                  @"com.trae.app", @"dev.kiro.", @"com.voideditor." ];
     names = @[ @"Code", @"Code - Insiders", @"Visual Studio Code", @"VSCodium", @"Cursor",
                @"Windsurf", @"Zed", @"Zed Preview", @"Xcode", @"Antigravity", @"Sublime Text", @"Nova",
-               @"Grok", @"Grok IDE", @"Grok Code", @"Trae", @"Kiro", @"Void",
+               @"Grok IDE", @"Grok Code", @"Trae", @"Kiro", @"Void",
                @"IntelliJ IDEA", @"IntelliJ IDEA CE", @"PyCharm", @"PyCharm CE", @"WebStorm", @"GoLand",
                @"RustRover", @"CLion", @"PhpStorm", @"RubyMine", @"Rider", @"DataGrip", @"DataSpell",
                @"Aqua", @"Android Studio", @"Fleet", @"JetBrains Fleet" ];
@@ -289,6 +299,19 @@ static BOOL ACIsEditor(NSString *bundle, NSString *name) {
       [nl containsString:@"clion"] || [nl containsString:@"phpstorm"] || [nl containsString:@"rubymine"] ||
       [nl containsString:@"datagrip"] || [nl containsString:@"android studio"]) return YES;
   return NO;
+}
+
+// Runtime editor check using the running app's bundle URL so desktop chat apps (like Antigravity App 2.x)
+// never receive IDE cursors while standalone code IDEs (VS Code, Insiders, Cursor, Antigravity IDE, JetBrains, Zed) do.
+static BOOL ACIsEditorApp(NSRunningApplication *app) {
+  if (!app) return NO;
+  NSString *b = app.bundleIdentifier ?: @"";
+  NSString *n = app.localizedName ?: @"";
+  if (!ACIsEditor(b, n)) return NO;
+  if ([b isEqual:@"com.google.antigravity"] || [n isEqual:@"Antigravity"]) {
+    if (ACIsAntigravityChatBundleURL(app.bundleURL)) return NO;
+  }
+  return YES;
 }
 
 // Terminal apps where Claude Code or Codex run interactively.
@@ -346,8 +369,8 @@ static BOOL ACIsTerminal(NSString *bundle, NSString *name) {
   p.level = NSStatusWindowLevel;
   p.hidesOnDeactivate = NO;
   p.releasedWhenClosed = NO;
-  p.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
-                         NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
+  p.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary |
+                         NSWindowCollectionBehaviorIgnoresCycle;
   p.contentView = [[ACCursorView alloc] initWithFrame:NSMakeRect(0, 0, 40, 40)];
   self.panels[agent] = p;
   return p;
@@ -373,8 +396,7 @@ static NSArray *ACWindows(NSArray **allOut) {
     NSDictionary *e = @{@"b" : [NSValue valueWithRect:NSRectFromCGRect(b)], @"pid" : @(pid), @"bundle" : app.bundleIdentifier ?: @"",
                         @"title" : [w[(id)kCGWindowName] isKindOfClass:NSString.class] ? w[(id)kCGWindowName] : @""};
     [all addObject:e];
-    NSString *owner = app.localizedName ?: w[(id)kCGWindowOwnerName];
-    if (ACIsEditor(app.bundleIdentifier, owner)) [eds addObject:e];
+    if (app ? ACIsEditorApp(app) : ACIsEditor(nil, w[(id)kCGWindowOwnerName])) [eds addObject:e];
   }
   if (list) CFRelease(list);
   if (allOut) *allOut = all;

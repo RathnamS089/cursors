@@ -917,12 +917,20 @@ pub fn active(s: &Session, now: u128, idle_ms: u128, host_open: bool) -> bool {
 pub fn hosts_from(ps: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     for line in ps.lines() {
-        let l = line.trim();
-        let argv0 = l.split_whitespace().next().unwrap_or("");
-        let name = argv0.rsplit('/').next().unwrap_or("").to_lowercase();
+        let l = line.trim().trim_matches('"');
+        let argv0 = l.split_whitespace().next().unwrap_or("").trim_matches('"');
+        let base = argv0.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
+        let name = base.strip_suffix(".exe").unwrap_or(&base);
         let args = l.to_lowercase();
         // Node CLIs show up as `node /path/to/codex ...`; look at the script too.
-        let script = l.split_whitespace().nth(1).map(|a| a.rsplit('/').next().unwrap_or("").to_lowercase()).unwrap_or_default();
+        let script = l
+            .split_whitespace()
+            .nth(1)
+            .map(|a| {
+                let s = a.trim_matches('"').rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
+                s.strip_suffix(".exe").unwrap_or(&s).to_string()
+            })
+            .unwrap_or_default();
         let is = |w: &str| name == w || ((name == "node" || name == "bun") && script == w);
         if is("codex") || args.contains("@openai/codex") || args.contains("codex app-server") {
             out.insert("codex".to_string());
@@ -944,7 +952,27 @@ pub fn hosts() -> HashSet<String> {
     let now = crate::util::now_ms();
     let mut g = c.lock().unwrap();
     if now.saturating_sub(g.0) > 5000 {
-        let ps = std::process::Command::new("/bin/ps").args(["-axo", "command="]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+        #[cfg(not(windows))]
+        let ps = std::process::Command::new("/bin/ps")
+            .args(["-axo", "command="])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        #[cfg(windows)]
+        let ps = {
+            let mut c = std::process::Command::new("tasklist");
+            crate::util::hide_console(&mut c);
+            c.args(["/FO", "CSV", "/NH"])
+                .output()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .filter_map(|l| l.split(',').next().map(|s| s.trim_matches('"').to_string()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default()
+        };
         *g = (now, hosts_from(&ps));
     }
     g.1.clone()

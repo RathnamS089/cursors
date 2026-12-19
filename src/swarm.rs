@@ -16,7 +16,7 @@ use crate::freefall;
 use crate::git;
 use crate::memory::{self, RankedPick};
 use crate::trio;
-use crate::util::{home, new_id, now_ms, run_lines};
+use crate::util::{find_on_path, hide_console, home, new_id, now_ms, run_lines};
 use crate::watch;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -78,7 +78,9 @@ fn repo_dir(s: &str) -> PathBuf {
 /// Safety Rule 5: never write into the Zeus repo without asking the person.
 pub fn is_zeus_repo(repo: &Path) -> bool {
     let lower = repo.to_string_lossy().to_lowercase();
-    lower.split('/').any(|seg| seg == "zeus" || seg.starts_with("zeus-") || seg.ends_with("-zeus"))
+    lower
+        .split(['/', '\\'])
+        .any(|seg| seg == "zeus" || seg.starts_with("zeus-") || seg.ends_with("-zeus"))
 }
 
 fn short_basename(s: &str, max_chars: usize) -> String {
@@ -383,11 +385,14 @@ fn parse_agent_output(text: &str) -> (String, u32, Vec<String>) {
 }
 
 fn verify_repo(repo: &Path) -> VerifyResult {
-    let cargo = home().join(".cargo/bin/cargo");
+    let cargo = home()
+        .join(".cargo")
+        .join("bin")
+        .join(if cfg!(windows) { "cargo.exe" } else { "cargo" });
     let cargo_bin = if cargo.is_file() {
-        cargo.to_string_lossy().to_string()
+        cargo
     } else {
-        "cargo".to_string()
+        find_on_path("cargo").unwrap_or_else(|| PathBuf::from("cargo"))
     };
 
     let nested_rust = repo.join("rust/Cargo.toml");
@@ -410,6 +415,7 @@ fn verify_repo(repo: &Path) -> VerifyResult {
     };
 
     let mut cmd = Command::new(&cargo_bin);
+    hide_console(&mut cmd);
     cmd.current_dir(repo)
         .args(["test", "--manifest-path"])
         .arg(&manifest_path)
@@ -751,21 +757,59 @@ fn short_patch_error(who_or_file: &str, raw: &str) -> String {
     }
 }
 
+/// Inline up to 420 numbered lines (~18 KB) of `focus_file` right into the swarm prompt so
+/// Codex, Claude, and Gemini can patch immediately on Turn 1 without wasting shell/read round-trips.
+fn read_focus_file_excerpt(work_dir: &Path, focus_file: &str) -> String {
+    let rel = focus_file.trim();
+    if rel.is_empty() || rel.contains("..") {
+        return String::new();
+    }
+    let path = if Path::new(rel).is_absolute() {
+        PathBuf::from(rel)
+    } else {
+        work_dir.join(rel)
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut total_lines = 0usize;
+    let mut truncated = false;
+    for (idx, line) in raw.lines().enumerate() {
+        total_lines = idx + 1;
+        if idx >= 420 || out.len() > 18_000 {
+            truncated = true;
+            break;
+        }
+        out.push_str(&format!("{:>4}: {line}\n", idx + 1));
+    }
+    if truncated {
+        out.push_str(&format!("... (truncated after {total_lines} lines)\n"));
+    }
+    out
+}
+
 fn swarm_prompt(
     agent: &str,
     repo: &Path,
     req: &SwarmReq,
     shared_ctx: &str,
+    focus_excerpt: &str,
     can_edit: bool,
     round: usize,
     quarrel_context: &str,
 ) -> String {
+    let tool_rule = if agent == "codex" {
+        "RULES: Be FAST (finish in <12s). Use the inlined target file below and apply your edit in ONE `apply_patch` call. Do NOT run builds/tests (`cargo`, `make`, `npm`, `git`) and do NOT re-read the file after `apply_patch` — Halo runs `cargo test` automatically."
+    } else {
+        "RULES: Be FAST (finish in <12s). NEVER run shell commands (`run_command`, `Bash`, `cargo`, `git`) — Halo runs `cargo test` automatically after your edit. Use the inlined target file below directly."
+    };
     let mut s = format!(
-        "You are {}, in Halo's fast 3-model ensemble (Codex, Claude, Gemini; Coordinator: {}) on {}.\n\
-         RULES: Be FAST (finish in <15s). NEVER run shell commands (`run_command`, `Bash`, `cargo`, `git`) — Halo runs `cargo test` automatically after your edit. Read only 1-2 relevant files.\n\n",
+        "You are {}, in Halo's fast 3-model ensemble (Codex, Claude, Gemini; Coordinator: {}) on {}.\n{}\n\n",
         label(agent),
         coordinator_label(&req.coordinator),
-        repo.display()
+        repo.display(),
+        tool_rule
     );
     if !shared_ctx.is_empty() {
         s.push_str(shared_ctx);
@@ -775,6 +819,12 @@ fn swarm_prompt(
     }
     if !req.focus_file.is_empty() {
         s.push_str(&format!("Target file: {}\n", req.focus_file));
+    }
+    if !focus_excerpt.is_empty() {
+        s.push_str(&format!(
+            "\n=== Current contents of {} (already loaded — edit directly) ===\n{}\n=== End of {} ===\n",
+            req.focus_file, focus_excerpt, req.focus_file
+        ));
     }
     if round >= 2 && !quarrel_context.is_empty() {
         s.push_str("\n=== ROUND 2 QUARREL — CONVERGE ON ONE SINGLE FIX ===\n");
@@ -889,11 +939,13 @@ fn run_parallel_round<F: FnMut(&Value)>(
                 let _ = memory::claim(&repo, &format!("{}:{}", agent, req.focus_file), agent, &req.task);
             }
 
+            let focus_excerpt = read_focus_file_excerpt(&work_dir, &req.focus_file);
             let prompt = swarm_prompt(
                 agent,
                 &repo,
                 &req,
                 &shared_ctx,
+                &focus_excerpt,
                 access == Access::Edit,
                 round,
                 &quarrel_context,
@@ -1018,14 +1070,14 @@ fn run_parallel_round<F: FnMut(&Value)>(
                 }));
                 proposals.push(p);
                 // Early Top-K Quorum: once 2/3 models finish AND agree on Top-1 (with code if editing),
-                // give the 3rd model a brief 4s grace window instead of waiting 38s!
+                // give the 3rd model a brief 6s grace window so Codex/others can finish cleanly without stalling!
                 if !quorum_shortened && proposals.len() >= 2 && (proposals.len() + errors.len()) < AGENTS.len() {
                     let preview_top = rank_top_k(&proposals, 1);
                     let has_agreed_pair = preview_top.first().map(|r| r.votes >= 2).unwrap_or(false);
                     let has_diff = !can_edit_repo || proposals.iter().any(|x| !x.diff.is_empty());
                     if has_agreed_pair && has_diff {
                         quorum_shortened = true;
-                        let early = Instant::now() + Duration::from_secs(4);
+                        let early = Instant::now() + Duration::from_secs(6);
                         if early < deadline {
                             deadline = early;
                         }
@@ -1431,9 +1483,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_prompt_inlines_focus_file_and_direct_apply_patch_hint() {
+        let req = SwarmReq {
+            repo: "/tmp/demo".into(),
+            task: "Add overflow check".into(),
+            focus_file: "src/lib.rs".into(),
+            app: "VS Code".into(),
+            top_k: 2,
+            allow_edits: true,
+            task_fp: String::new(),
+            coordinator: "antigravity".into(),
+            quarrel_on_error: true,
+            write_in_editor: false,
+            allow_single_verified: false,
+        };
+        let p = swarm_prompt("codex", Path::new("/tmp/demo"), &req, "", "   1: pub fn add(a: i32, b: i32) -> i32 { a + b }\n", true, 1, "");
+        assert!(p.contains("ONE `apply_patch` call"));
+        assert!(p.contains("Current contents of src/lib.rs"));
+        assert!(p.contains("pub fn add(a: i32, b: i32)"));
+    }
+
+    #[test]
     fn zeus_repo_is_protected() {
         assert!(is_zeus_repo(Path::new("/Users/me/Zeus")));
         assert!(is_zeus_repo(Path::new("/Users/me/zeus-app/sub")));
+        assert!(is_zeus_repo(Path::new(r"C:\Users\me\zeus-app\sub")));
         assert!(!is_zeus_repo(Path::new("/Users/me/Agent-dock/halo")));
     }
 

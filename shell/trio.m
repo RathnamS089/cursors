@@ -1025,7 +1025,7 @@ static NSDictionary *TFindCodeSurface(NSArray *textAreas, NSRect win, NSDictiona
 
 @interface TBubble : NSPanel
 @property(strong) NSTextField *label;
-- (void)show:(NSAttributedString *)text near:(NSPoint)cgPoint;
+- (void)show:(NSAttributedString *)text near:(NSPoint)cgPoint inWindow:(NSRect)win;
 @end
 
 // Clean 1-line Live Activity sanitizer: collapses newlines/backticks, strips temp `/var/folders/...` paths,
@@ -1058,7 +1058,7 @@ static NSString *TCompactLine(NSString *s, NSUInteger maxLen) {
   self.level = NSStatusWindowLevel;
   self.hidesOnDeactivate = NO;
   self.releasedWhenClosed = NO;
-  self.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+  self.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
   NSView *bg = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 336, 72)];
   bg.wantsLayer = YES;
   bg.layer.backgroundColor = [NSColor colorWithSRGBRed:0.07 green:0.08 blue:0.10 alpha:0.93].CGColor;
@@ -1073,20 +1073,28 @@ static NSString *TCompactLine(NSString *s, NSUInteger maxLen) {
   return self;
 }
 
-- (void)show:(NSAttributedString *)text near:(NSPoint)cg {
+- (void)show:(NSAttributedString *)text near:(NSPoint)cg inWindow:(NSRect)win {
   self.label.attributedStringValue = text;
   NSSize s = [self.label sizeThatFits:NSMakeSize(312, 260)];
   CGFloat h = MIN(220.0, ceil(s.height) + 20.0);
   self.label.frame = NSMakeRect(12, 10, 312, h - 20.0);
-  NSPoint p = NSMakePoint(cg.x, PrimaryH() - cg.y);  // to Cocoa
+  CGFloat ph = PrimaryH();
+  NSPoint p = NSMakePoint(cg.x, ph - cg.y);  // to Cocoa
   NSRect f = NSMakeRect(round(p.x), round(p.y - h), 336, h);
   NSScreen *scr = NSScreen.mainScreen;
   for (NSScreen *s2 in NSScreen.screens) if (NSPointInRect(p, s2.frame)) scr = s2;
-  NSRect vis = scr.visibleFrame;
-  if (NSMaxX(f) > NSMaxX(vis)) f.origin.x = NSMaxX(vis) - f.size.width - 8;
-  if (f.origin.x < vis.origin.x + 8) f.origin.x = vis.origin.x + 8;
-  if (f.origin.y < vis.origin.y + 8) f.origin.y = vis.origin.y + 8;
-  if (NSMaxY(f) > NSMaxY(vis) - 8) f.origin.y = NSMaxY(vis) - f.size.height - 8;
+  NSRect bounds = scr.visibleFrame;
+  // Strictly clamp inside the active code IDE window so the overlay never pokes outside the IDE.
+  if (win.size.width >= 352 && win.size.height >= h + 16) {
+    NSRect winCocoa = NSMakeRect(win.origin.x, ph - NSMaxY(win), win.size.width, win.size.height);
+    NSRect inter = NSIntersectionRect(bounds, winCocoa);
+    if (inter.size.width >= 352 && inter.size.height >= h + 16) bounds = inter;
+    else bounds = winCocoa;
+  }
+  if (NSMaxX(f) > NSMaxX(bounds) - 8) f.origin.x = NSMaxX(bounds) - f.size.width - 8;
+  if (f.origin.x < bounds.origin.x + 8) f.origin.x = bounds.origin.x + 8;
+  if (f.origin.y < bounds.origin.y + 8) f.origin.y = bounds.origin.y + 8;
+  if (NSMaxY(f) > NSMaxY(bounds) - 8) f.origin.y = NSMaxY(bounds) - f.size.height - 8;
   [self setFrame:f display:YES];
   if (!self.isVisible) {
     self.alphaValue = 0;
@@ -1114,7 +1122,7 @@ static NSString *TCompactLine(NSString *s, NSUInteger maxLen) {
   self.level = NSStatusWindowLevel;
   self.hidesOnDeactivate = NO;
   self.releasedWhenClosed = NO;
-  self.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+  self.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
   NSView *bg = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 440, 100)];
   bg.wantsLayer = YES;
   bg.layer.backgroundColor = [NSColor colorWithSRGBRed:0.07 green:0.08 blue:0.10 alpha:0.94].CGColor;
@@ -1188,18 +1196,25 @@ static NSString *TCompactLine(NSString *s, NSUInteger maxLen) {
   CGFloat h = MIN(220.0, ceil(s.height) + 20.0);
   self.label.frame = NSMakeRect(12, 10, w - 24.0, h - 20.0);
 
-  // Anchor neatly near bottom-right of the active editor window (below the top-right Live Activity pill).
+  // Anchor neatly near bottom-right of the active editor window (clamped strictly inside `win`).
+  CGFloat ph = PrimaryH();
   CGFloat cgX = MAX(NSMinX(win) + 18.0, NSMaxX(win) - w - 18.0);
   CGFloat cgBottom = NSMaxY(win) - 24.0;
-  NSPoint cocoaOrigin = NSMakePoint(round(cgX), round(PrimaryH() - cgBottom));
+  NSPoint cocoaOrigin = NSMakePoint(round(cgX), round(ph - cgBottom));
   NSRect f = NSMakeRect(cocoaOrigin.x, cocoaOrigin.y, w, h);
   NSScreen *scr = NSScreen.mainScreen;
   for (NSScreen *s2 in NSScreen.screens) if (NSPointInRect(cocoaOrigin, s2.frame)) scr = s2;
-  NSRect vis = scr.visibleFrame;
-  if (NSMaxX(f) > NSMaxX(vis)) f.origin.x = NSMaxX(vis) - f.size.width - 8;
-  if (f.origin.x < vis.origin.x + 8) f.origin.x = vis.origin.x + 8;
-  if (f.origin.y < vis.origin.y + 8) f.origin.y = vis.origin.y + 8;
-  if (NSMaxY(f) > NSMaxY(vis) - 8) f.origin.y = NSMaxY(vis) - f.size.height - 8;
+  NSRect bounds = scr.visibleFrame;
+  if (win.size.width >= w + 16 && win.size.height >= h + 16) {
+    NSRect winCocoa = NSMakeRect(win.origin.x, ph - NSMaxY(win), win.size.width, win.size.height);
+    NSRect inter = NSIntersectionRect(bounds, winCocoa);
+    if (inter.size.width >= w + 16 && inter.size.height >= h + 16) bounds = inter;
+    else bounds = winCocoa;
+  }
+  if (NSMaxX(f) > NSMaxX(bounds) - 8) f.origin.x = NSMaxX(bounds) - f.size.width - 8;
+  if (f.origin.x < bounds.origin.x + 8) f.origin.x = bounds.origin.x + 8;
+  if (f.origin.y < bounds.origin.y + 8) f.origin.y = bounds.origin.y + 8;
+  if (NSMaxY(f) > NSMaxY(bounds) - 8) f.origin.y = NSMaxY(bounds) - f.size.height - 8;
   [self setFrame:f display:YES];
   if (!self.isVisible) {
     self.alphaValue = 0;
@@ -1244,6 +1259,26 @@ static NSPoint TClampInWindow(NSPoint p, NSRect win) {
   p.x = MAX(minX, MIN(maxX, p.x));
   p.y = MAX(minY, MIN(maxY, p.y));
   return p;
+}
+
+// Clamp a cursor tip so the ENTIRE rendered cursor panel (arrow + name/status pill of size `sz`)
+// stays 100% strictly inside the active code IDE window `win` — never overhanging right/bottom edges.
+static NSPoint TClampTipForPanelSize(NSPoint tip, NSSize sz, NSRect win) {
+  if (win.size.width < 60 || win.size.height < 60) return tip;
+  CGFloat pad = 6.0;
+  CGFloat minX = NSMinX(win) + kACTipX + pad;
+  CGFloat maxX = NSMaxX(win) - MAX(24.0, sz.width - kACTipX) - pad;
+  if (maxX < minX) {
+    minX = NSMinX(win) + kACTipX;
+    maxX = MAX(minX, NSMaxX(win) - 20.0);
+  }
+  CGFloat minY = NSMinY(win) + kACTipY + pad;
+  CGFloat maxY = NSMaxY(win) - MAX(24.0, sz.height - kACTipY) - pad;
+  if (maxY < minY) {
+    minY = NSMinY(win) + kACTipY;
+    maxY = MAX(minY, NSMaxY(win) - 20.0);
+  }
+  return NSMakePoint(MAX(minX, MIN(maxX, tip.x)), MAX(minY, MIN(maxY, tip.y)));
 }
 
 static NSPoint TRandomSpotInWindow(NSRect win, NSArray<NSValue *> *avoid) {
@@ -1318,8 +1353,8 @@ static void TStepKinematics(NSDictionary<NSString *, TCursorBody *> *bodies, NSR
 
   int substeps = (dt > 0.011) ? 2 : 1;
   double h = dt / (double)substeps;
-  CGFloat padL = NSMinX(win) + 46.0, padR = NSMaxX(win) - 52.0;
-  CGFloat padT = NSMinY(win) + 52.0, padB = NSMaxY(win) - 52.0;
+  CGFloat padL = NSMinX(win) + 46.0, padR = NSMaxX(win) - MIN(210.0, win.size.width * 0.28);
+  CGFloat padT = NSMinY(win) + 52.0, padB = NSMaxY(win) - MIN(76.0, win.size.height * 0.16);
 
   for (int step = 0; step < substeps; step++) {
     double subNow = now - dt + h * (double)(step + 1);
@@ -1647,6 +1682,7 @@ static int TDumpAX(NSString *target, NSString *outPath);
   [self stopDisplayLink];
   [self detachObserver];
   [NSNotificationCenter.defaultCenter removeObserver:self];
+  [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
 }
 
 - (NSString *)repo {
@@ -1737,6 +1773,13 @@ static int TDumpAX(NSString *target, NSString *outPath);
   [NSRunLoop.mainRunLoop addTimer:hbTimer forMode:NSRunLoopCommonModes];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screenParametersChanged:)
                                              name:NSApplicationDidChangeScreenParametersNotification object:nil];
+  // Instantaneously hide cursors and overlays the millisecond the user switches away from a code IDE
+  // (e.g. to Antigravity App chat, Chrome, Terminal, Finder, or another Mission Control Space).
+  NSNotificationCenter *wnc = NSWorkspace.sharedWorkspace.notificationCenter;
+  [wnc addObserver:self selector:@selector(workspaceContextChanged:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
+  [wnc addObserver:self selector:@selector(workspaceContextChanged:) name:NSWorkspaceDidDeactivateApplicationNotification object:nil];
+  [wnc addObserver:self selector:@selector(workspaceContextChanged:) name:NSWorkspaceDidHideApplicationNotification object:nil];
+  [wnc addObserver:self selector:@selector(workspaceContextChanged:) name:NSWorkspaceActiveSpaceDidChangeNotification object:nil];
   [self startDisplayLink];
 
   if ([NSProcessInfo.processInfo.arguments containsObject:@"--test"])
@@ -1746,6 +1789,21 @@ static int TDumpAX(NSString *target, NSString *outPath);
 - (void)applicationWillTerminate:(NSNotification *)n {
   [self stopDisplayLink];
   [self detachObserver];
+  [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+}
+
+- (void)workspaceContextChanged:(NSNotification *)n {
+  NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+  BOOL isSelfTest = (front.processIdentifier == getpid() && self.testWindow.isVisible && self.testWindow.isKeyWindow);
+  if (!isSelfTest && !ACIsEditorApp(front)) {
+    [self detachObserver];
+    [self hideAllOverlays];
+    return;
+  }
+  if (!self.paused) {
+    self.axDirty = YES;
+    [self tick];
+  }
 }
 
 - (void)refreshAuthStatus {
@@ -2044,7 +2102,7 @@ static int TDumpAX(NSString *target, NSString *outPath);
   p.level = NSStatusWindowLevel;
   p.hidesOnDeactivate = NO;
   p.releasedWhenClosed = NO;
-  p.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
+  p.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
   ACCursorView *cv = [[ACCursorView alloc] initWithFrame:NSMakeRect(0, 0, 40, 40)];
   cv.wantsLayer = YES;
   cv.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
@@ -2170,6 +2228,21 @@ static int TDumpAX(NSString *target, NSString *outPath);
   [self.diffPanel orderOut:nil];
 }
 
+- (void)hideAllOverlays {
+  [self hidePointers];
+  [self.bubble orderOut:nil];
+}
+
+// Strict live gate: YES only while an actual code IDE (or Halo's explicit --test window) is frontmost
+// with a valid visible on-screen window rect. Prevents cursors/bubbles from ever leaking outside IDEs.
+- (BOOL)isFrontEditorLive {
+  if (self.paused || !self.editorActive || self.win.size.width < 60 || self.win.size.height < 60) return NO;
+  NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+  if (!front || front.processIdentifier != self.pid) return NO;
+  if (self.pid == getpid()) return self.testWindow.isVisible && self.testWindow.isKeyWindow;
+  return ACIsEditorApp(front);
+}
+
 // Non-blocking CoreGraphics window-stack refresh on `_winQueue` (zero main-thread stalls).
 // Also auto-detects the active workspace repo from VS Code / Antigravity / JetBrains / Zed / Cursor / Grok IDE titles.
 - (void)refreshWindowsAsyncForPid:(pid_t)targetPid completion:(void (^)(BOOL found, NSRect winRect))done {
@@ -2186,8 +2259,13 @@ static int TDumpAX(NSString *target, NSString *outPath);
       self->_winRefreshInFlight = NO;
       self.lastAllWindows = all;
       self.lastWindowsAt = [NSDate date];
-      if (found && targetPid == self.pid && targetPid != me) {
-        self.win = targetWin;
+      if (targetPid == self.pid && targetPid != me) {
+        if (found && targetWin.size.width >= 60 && targetWin.size.height >= 60) {
+          self.win = targetWin;
+        } else {
+          // The IDE window was minimized, closed, or moved off-Space: hide immediately.
+          [self hideAllOverlays];
+        }
       }
       if (detectedRepo.length && ![self.autoRepo isEqual:detectedRepo]) {
         self.autoRepo = detectedRepo;
@@ -2214,11 +2292,9 @@ static int TDumpAX(NSString *target, NSString *outPath);
   self.lastKinematicsAt = now;
   if (self.paused || !self.editorActive || self.win.size.width < 60 || self.win.size.height < 60) return;
 
-  // Verify the code editor (or Halo test window) is STILL frontmost right now.
-  NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-  if (front.processIdentifier != self.pid) {
-    [self hidePointers];
-    [self.bubble orderOut:nil];
+  // Strictly verify an actual code IDE (or Halo test window) is STILL frontmost right now.
+  if (![self isFrontEditorLive]) {
+    [self hideAllOverlays];
     return;
   }
 
@@ -2240,13 +2316,24 @@ static int TDumpAX(NSString *target, NSString *outPath);
     ACCursorView *v = (ACCursorView *)p.contentView;
     if (!v.info) [self setCursorStyle:a status:@"watching" badge:nil winner:NO live:NO];
 
-    // Occlusion check: hide cursor if another normal window covers the editor at its tip.
+    NSSize sz = self.panelSizes[a] ? [self.panelSizes[a] sizeValue] : [ACCursorView sizeFor:v.info];
+    // Clamp the FULL cursor panel (arrow + status pill) strictly inside the active IDE window.
+    NSPoint clampedTip = TClampTipForPanelSize(b.pos, sz, self.win);
+
+    // Occlusion check: hide cursor if another normal window covers the IDE at either the tip or pill center.
     BOOL covered = NO;
     if (self.pid != getpid() && self.lastAllWindows.count) {
-      for (NSDictionary *w in self.lastAllWindows) {
-        if (NSPointInRect(b.pos, [w[@"b"] rectValue])) {
-          covered = ([w[@"pid"] intValue] != self.pid);
-          break;
+      NSPoint probes[2] = {
+        clampedTip,
+        NSMakePoint(MIN(NSMaxX(self.win) - 4, clampedTip.x + sz.width * 0.45),
+                    MIN(NSMaxY(self.win) - 4, clampedTip.y + 18.0))
+      };
+      for (int k = 0; k < 2 && !covered; k++) {
+        for (NSDictionary *w in self.lastAllWindows) {
+          if (NSPointInRect(probes[k], [w[@"b"] rectValue])) {
+            if ([w[@"pid"] intValue] != self.pid) covered = YES;
+            break;
+          }
         }
       }
     }
@@ -2255,11 +2342,10 @@ static int TDumpAX(NSString *target, NSString *outPath);
       continue;
     }
 
-    NSSize sz = self.panelSizes[a] ? [self.panelSizes[a] sizeValue] : [ACCursorView sizeFor:v.info];
     CGFloat scale = p.backingScaleFactor > 0 ? p.backingScaleFactor : fallbackScale;
-    NSPoint origin = NSMakePoint(round((b.pos.x - kACTipX) * scale) / scale,
-                                 round((ph - b.pos.y - (sz.height - kACTipY)) * scale) / scale);
-    self.tips[a] = [NSValue valueWithPoint:b.pos];
+    NSPoint origin = NSMakePoint(round((clampedTip.x - kACTipX) * scale) / scale,
+                                 round((ph - clampedTip.y - (sz.height - kACTipY)) * scale) / scale);
+    self.tips[a] = [NSValue valueWithPoint:clampedTip];
 
     BOOL sizeChanged = (fabs(p.frame.size.width - sz.width) > 0.5 || fabs(p.frame.size.height - sz.height) > 0.5);
     if (sizeChanged || v.needsDisplay || !p.isVisible) {
@@ -2477,7 +2563,7 @@ static BOOL TBridgeIsAlive(NSString *repo) {
 //    gliding the winning cursor down the canvas (zero auto-brace collisions on JetBrains/Zed/VS Code!),
 //    then opens the native IDE side-by-side diff tab.
 - (void)showAppliedDiffs:(NSArray<NSDictionary *> *)diffs winner:(NSString *)winner badge:(NSString *)badge duration:(double)secs {
-  if (!diffs.count || !self.editorActive) return;
+  if (!diffs.count || ![self isFrontEditorLive]) return;
   NSDictionary *first = diffs[0];
   NSString *rel = [first[@"file"] isKindOfClass:NSString.class] ? first[@"file"] : @"";
   NSString *before = [first[@"before"] isKindOfClass:NSString.class] ? first[@"before"] : @"";
@@ -2540,13 +2626,14 @@ static BOOL TBridgeIsAlive(NSString *repo) {
     NSUInteger steps = MIN(MAX(totalStreamLines, (NSUInteger)3), (NSUInteger)18);
     for (NSUInteger k = 0; k < steps; k++) {
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((0.25 + k * 0.085) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (!self.editorActive) return;
+        if (![self isFrontEditorLive]) return;
         NSPoint pt = NSMakePoint(baseTip.x + (k % 3) * 14.0, baseTip.y + k * 14.0);
         [self move:who to:pt status:[NSString stringWithFormat:@"writing %@:%ld", shortName, (long)(ln + (long)k)] badge:badge winner:YES live:YES then:nil];
       });
     }
     double finishDelay = 0.55 + steps * 0.085 + streamHunks.count * 0.22;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(finishDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      if (![self isFrontEditorLive]) return;
       if (self.panels[who]) ACTap(self.panels[who]);
       [self setCursorStyle:who status:[NSString stringWithFormat:@"wrote %@ +%ld/-%ld", shortName, (long)added, (long)removed] badge:badge winner:YES live:NO];
     });
@@ -2589,7 +2676,7 @@ static BOOL TBridgeIsAlive(NSString *repo) {
           [joined writeToFile:after atomically:YES encoding:NSUTF8StringEncoding error:nil];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-          if (!self.editorActive) return;
+          if (![self isFrontEditorLive]) return;
           NSPoint pt = NSMakePoint(baseTip.x + (step % 3) * 14.0, baseTip.y + step * 14.0);
           [self move:who to:pt status:[NSString stringWithFormat:@"writing %@:%ld", shortName, (long)(ln + (long)take - 1)] badge:badge winner:YES live:YES then:nil];
         });
@@ -2597,6 +2684,7 @@ static BOOL TBridgeIsAlive(NSString *repo) {
     }
     double doneAt = (steps + 1) * 0.095 + 0.15;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(doneAt * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      if (![self isFrontEditorLive]) return;
       if (self.panels[who]) ACTap(self.panels[who]);
       [self setCursorStyle:who status:[NSString stringWithFormat:@"wrote %@ +%ld/-%ld", shortName, (long)added, (long)removed] badge:badge winner:YES live:NO];
       if (self.liveDiffEnabled && hasNativeDiffIDE && after.length && before.length) {
@@ -3087,12 +3175,11 @@ static NSDictionary *TScanTextAreas(NSArray *textAreas, NSRect win) {
     return;
   }
 
-  // Strictly code editors only: cursors never appear in or monitor non-editor apps.
-  BOOL isEd = ACIsEditor(front.bundleIdentifier, front.localizedName);
+  // Strictly code editors only: cursors never appear in or monitor non-editor apps (including Antigravity App chat).
+  BOOL isEd = ACIsEditorApp(front);
   if (!isEd) {
     [self detachObserver];
-    [self hidePointers];
-    [self.bubble orderOut:nil];
+    [self hideAllOverlays];
     if (done) done(nil);
     return;
   }
@@ -3104,7 +3191,7 @@ static NSDictionary *TScanTextAreas(NSArray *textAreas, NSRect win) {
 
   void (^proceedWithWin)(BOOL, NSRect) = ^(BOOL found, NSRect winRect) {
     if (!found || winRect.size.width < 60 || winRect.size.height < 60) {
-      [self hidePointers];
+      [self hideAllOverlays];
       if (done) done(nil);
       return;
     }
@@ -3582,8 +3669,12 @@ static NSDictionary *TScanTextAreas(NSArray *textAreas, NSRect win) {
   }];
 }
 
-// Lines of [agent, text, bold] in the bubble; the agent's color marks its line.
+// Lines of [agent, text, bold] in the bubble; strictly shown ONLY while a code IDE is frontmost.
 - (void)say:(NSArray *)parts near:(NSPoint)cg seconds:(double)secs {
+  if (![self isFrontEditorLive]) {
+    [self.bubble orderOut:nil];
+    return;
+  }
   NSMutableAttributedString *s = [NSMutableAttributedString new];
   for (NSArray *p in parts) {
     NSString *a = p[0];
@@ -3596,7 +3687,7 @@ static NSDictionary *TScanTextAreas(NSArray *textAreas, NSRect win) {
     [s appendAttributedString:[[NSAttributedString alloc] initWithString:p[1] attributes:@{NSForegroundColorAttributeName : NSColor.whiteColor, NSFontAttributeName : f}]];
   }
   while (s.length && [s.string hasSuffix:@"\n"]) [s deleteCharactersInRange:NSMakeRange(s.length - 1, 1)];
-  [self.bubble show:s near:cg];
+  [self.bubble show:s near:cg inWindow:self.win];
   self.bubbleUntil = secs > 0 ? [NSDate dateWithTimeIntervalSinceNow:secs] : [NSDate distantFuture];
 }
 
@@ -3940,10 +4031,30 @@ static int TSelfTest(void) {
     TCHECK("editor allows Android Studio", ACIsEditor(@"com.google.android.studio", @"Android Studio"));
     TCHECK("editor allows Zed", ACIsEditor(@"dev.zed.Zed", @"Zed"));
     TCHECK("editor allows Grok IDE", ACIsEditor(@"ai.x.grok.ide", @"Grok IDE"));
+    TCHECK("editor rejects bare Grok chat", !ACIsEditor(@"ai.x.grok.chat", @"Grok"));
     TCHECK("editor rejects Firefox", !ACIsEditor(@"org.mozilla.firefox", @"Firefox"));
     TCHECK("editor rejects Safari", !ACIsEditor(@"com.apple.Safari", @"Safari"));
     TCHECK("editor rejects Terminal", !ACIsEditor(@"com.apple.Terminal", @"Terminal"));
     TCHECK("editor rejects Finder", !ACIsEditor(@"com.apple.finder", @"Finder"));
+
+    // Antigravity App 2.x desktop chat (app.asar, no app/product.json) vs standalone Antigravity IDE (app/product.json)
+    NSString *tmpRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"halo-ag-test-%d", getpid()]];
+    NSString *chatApp = [tmpRoot stringByAppendingPathComponent:@"AntigravityChat.app"];
+    NSString *ideApp = [tmpRoot stringByAppendingPathComponent:@"AntigravityIDE.app"];
+    [NSFileManager.defaultManager createDirectoryAtPath:[chatApp stringByAppendingPathComponent:@"Contents/Resources"] withIntermediateDirectories:YES attributes:nil error:nil];
+    [@"asar" writeToFile:[chatApp stringByAppendingPathComponent:@"Contents/Resources/app.asar"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [NSFileManager.defaultManager createDirectoryAtPath:[ideApp stringByAppendingPathComponent:@"Contents/Resources/app"] withIntermediateDirectories:YES attributes:nil error:nil];
+    [@"{}" writeToFile:[ideApp stringByAppendingPathComponent:@"Contents/Resources/app/product.json"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    TCHECK("antigravity desktop chat app excluded", ACIsAntigravityChatBundleURL([NSURL fileURLWithPath:chatApp]));
+    TCHECK("antigravity standalone IDE allowed", !ACIsAntigravityChatBundleURL([NSURL fileURLWithPath:ideApp]));
+    [NSFileManager.defaultManager removeItemAtPath:tmpRoot error:nil];
+
+    // Full cursor panel (arrow + status pill) must stay 100% strictly inside the IDE window bounds
+    NSRect ideWin = NSMakeRect(100, 80, 1000, 700);
+    NSSize pillSz = NSMakeSize(220, 64);
+    NSPoint clampedCorner = TClampTipForPanelSize(NSMakePoint(1095, 775), pillSz, ideWin);
+    NSRect panelCG = NSMakeRect(clampedCorner.x - kACTipX, clampedCorner.y - kACTipY, pillSz.width, pillSz.height);
+    TCHECK("full cursor panel stays inside IDE bounds", NSContainsRect(ideWin, panelCG));
   }
 
   // 13. Multi-IDE chat composer & code editor surface detection + key mapping + Zeus guard

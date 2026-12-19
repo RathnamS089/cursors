@@ -1,14 +1,14 @@
 # Cursors (Halo)
 
-**Three live agent cursors — Claude, Codex, and Gemini — working together inside your macOS code editor.**
+**Three live agent cursors — Claude, Codex, and Gemini — working together strictly inside your code IDE (macOS & Windows).**
 
-Halo is a native macOS menu-bar app (`Halo.app`, Objective-C + Rust core) that renders three independent, physics-driven agent cursors directly over your active code editor. They collaborate as a parallel ensemble swarm with a single shared context memory, resolve coding decisions via Top-K consensus, stream verified diffs inline into your editor, and pair macOS Accessibility (`AXUIElement`/`AXPress`) with [Freefall](https://github.com/RathnamS089/halo) (`freefall mcp`).
+Halo is a native desktop app (**macOS `Halo.app`** in Objective-C + Rust core, and **Windows `halo.exe`** native Win32 layered overlay + Rust core) that renders three independent, physics-driven agent cursors directly over your active code IDE. They collaborate as a parallel ensemble swarm with a single shared context memory, resolve coding decisions via Top-K consensus, stream verified diffs inline into your editor, and pair OS Accessibility with [Freefall](https://github.com/RathnamS089/halo) (`freefall mcp`).
 
 ## Features
 
 - **60 FPS Free-Roam Cursor Kinematics** — Each agent has its own color (**Codex** white, **Claude** orange `#E8743B`, **Gemini** Google four-color), spawns inside the frontmost code editor, roams smoothly with spring-damper steering and soft repulsion, and glides onto picks or active edit lines.
-- **Code Editors Only** — Cursors stay strictly inside code editor windows (VS Code, VS Code Insiders, Antigravity, Cursor, Windsurf, Zed, Grok IDE, JetBrains IDEs, Xcode, Sublime Text, Nova) and skip `AXTabGroup`/`AXTab` so concurrent/background tabs are never monitored.
-- **Parallel 3-Agent Ensemble Swarm & Top-K Consensus** — Runs Claude Code (`claude -p`), Codex (`codex exec`), and Gemini (`agy -p`) in parallel in isolated git worktrees, shares a single deduplicated context memory (`<repo>/.halo/context.json` + `<repo>/.halo/handoff.md`), ranks proposals/patches by agreement and confidence, and only accepts edits when Top-K consensus and tests pass.
+- **Code IDEs Only (Strict Confinement)** — Cursors and overlays stay strictly inside active code IDE windows (VS Code, VS Code Insiders, Cursor, Windsurf, Zed, Grok IDE, JetBrains IDEs, Visual Studio, Xcode, Sublime Text, Nova, standalone Antigravity IDE), hide instantaneously when switching to chat apps (including Antigravity desktop App), browsers, terminals, or other Spaces, clamp the full cursor + status pill inside IDE bounds, and skip `AXTabGroup`/`AXTab` so concurrent tabs are never monitored.
+- **Fast Parallel 3-Agent Ensemble & Top-K Consensus** — Runs Claude Code (`claude -p`), Codex (`codex exec --ephemeral --ignore-user-config --ignore-rules -c approval_policy="never"` with inlined target file context), and Gemini (`agy -p`) in parallel in isolated git worktrees, shares a single deduplicated context memory (`<repo>/.halo/context.json` + `<repo>/.halo/handoff.md`), ranks proposals/patches by agreement and confidence, and only accepts edits when Top-K consensus and tests pass.
 - **Live Inline Editing & Native Diffs** — Streams verified Top-K hunks directly into open editors via the included [Halo Live Inline Editor Bridge](extensions/halo-editor-bridge/) (`editor.edit()` with inline red/green diff highlights and native `⌘Z` undo for VS Code / Insiders / Cursor / Antigravity / Grok IDE) with automatic fallback to native IDE side-by-side diff tabs and progressive file streaming for JetBrains / Zed / Xcode.
 - **OAuth-Only (Zero API Keys)** — Uses each CLI's own browser OAuth login (`claude`, `codex`, `agy`) and strips API key / custom base-URL environment variables so no API keys are required or accepted.
 - **Freefall MCP Backend Included** — Bundles Freefall as a git submodule (`freefall/`) and auto-detects `freefall/.venv/bin/freefall` (or `FREEFALL_BIN` / global installs) for `freefall mcp` screen observation alongside native macOS Accessibility.
@@ -22,9 +22,9 @@ Halo is a native macOS menu-bar app (`Halo.app`, Objective-C + Rust core) that r
 
 ## Requirements
 
-- **macOS 14+** (Apple Silicon or Intel) with Xcode Command Line Tools
-- **Rust** via `rustup` (`~/.cargo/bin/cargo`)
-- **Python 3.12–3.13** + [`uv`](https://docs.astral.sh/uv/) (for the Freefall submodule CLI)
+- **macOS 14+** (Apple Silicon or Intel) with Xcode Command Line Tools, **or Windows 10/11 (x64)** with MSVC Build Tools
+- **Rust** via `rustup` (`cargo`)
+- **Python 3.12–3.13** + [`uv`](https://docs.astral.sh/uv/) (optional, for the Freefall submodule CLI)
 - At least one signed-in agent CLI via OAuth:
   - Claude Code (`claude`)
   - Codex (`codex`)
@@ -60,14 +60,24 @@ cp -R extensions/halo-editor-bridge/* ~/.vscode-insiders/extensions/halo.halo-ed
 
 Then run **Developer: Reload Window** (`⇧⌘P`) in your editor.
 
-## Build, Test & CLI Runner
+## Build, Test & Release Packages
 
+### macOS
 ```bash
-make test         # Runs Halo --self-test (61 ObjC checks) + cargo test --release (26 Rust tests)
+make test         # Runs Halo --self-test (65 ObjC checks) + halo --self-test + cargo test --release
 make app          # Builds build/Halo.app without installing
 make install      # Builds, signs, and copies to ~/Applications/Halo.app
-make clean        # Removes build/ and target/
+make release      # Packages dist/Halo-macos-arm64.zip + SHA256 checksum
+make clean        # Removes build/, dist/, and target/
 ```
+
+### Windows (PowerShell)
+```powershell
+.\scripts\package-release.ps1         # Builds target\release\halo.exe, runs tests, packages dist\Halo-windows-x64.zip
+.\scripts\install-vscode-bridge.ps1   # Installs Halo Live Editor Bridge into VS Code & VS Code Insiders
+```
+
+GitHub Actions (`.github/workflows/release.yml`) automatically builds and tests both **macOS (`Halo-macos-arm64.zip`)** and **Windows (`Halo-windows-x64.zip`)** release archives on every Pull Request and tag (`v*`).
 
 Run a single 3-agent swarm round directly from the terminal:
 

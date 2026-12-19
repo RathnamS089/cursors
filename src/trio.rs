@@ -206,10 +206,11 @@ pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
         });
     }
     drop(tx);
-    let deadline = Instant::now() + Duration::from_secs(130);
+    let mut deadline = Instant::now() + Duration::from_secs(75);
     let mut votes = vec![];
     let mut errors = vec![];
     let mut by_opt: HashMap<usize, (Vec<String>, f64)> = HashMap::new();
+    let mut quorum_shortened = false;
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         match rx.recv_timeout(left) {
             Ok(StreamMsg::Status(agent, status)) => {
@@ -225,12 +226,27 @@ pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
                 let ev = json!({ "event": "vote", "agent": agent, "pick": pick, "why": why, "confidence": conf });
                 on_event(&ev);
                 votes.push(json!({ "agent": agent, "pick": pick, "why": why, "confidence": conf }));
+                if !quorum_shortened && votes.len() >= 2 && (votes.len() + errors.len()) < AGENTS.len() {
+                    if by_opt.values().any(|(a, _)| a.len() >= 2) {
+                        quorum_shortened = true;
+                        let early = Instant::now() + Duration::from_secs(6);
+                        if early < deadline {
+                            deadline = early;
+                        }
+                    }
+                }
+                if votes.len() + errors.len() >= AGENTS.len() {
+                    break;
+                }
             }
             Ok(StreamMsg::Done(agent, None, text)) => {
                 let err: String = text.chars().take(300).collect();
                 let ev = json!({ "event": "error", "agent": agent, "error": err });
                 on_event(&ev);
                 errors.push(json!({ "agent": agent, "error": err }));
+                if votes.len() + errors.len() >= AGENTS.len() {
+                    break;
+                }
             }
             Err(_) => break,
         }
@@ -292,8 +308,7 @@ pub fn record(repo: &str, line: &str) {
 }
 
 fn chrono_now() -> String {
-    let out = std::process::Command::new("/bin/date").arg("+%Y-%m-%d %H:%M").output();
-    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+    crate::util::utc_timestamp_hm()
 }
 
 #[cfg(test)]
