@@ -55,6 +55,7 @@ src/trace.rs      Lightweight span tracer for agent runs.
 src/util.rs       PATH resolution for GUI apps, OAuth-only env scrubbing, and process timeouts.
 extensions/       VS Code / Code Insiders / Cursor / Antigravity companion bridge (`halo-editor-bridge`).
 examples/         `swarm_run.rs` CLI runner for live 3-agent swarm rounds.
+freefall/         Git submodule (`RathnamS089/halo`, fork of Freefall) providing the `freefall mcp` backend.
 ```
 
 Flow: `tick` → `scan` (AX walk → `TFindChoice`) → `TNeedsPerson`? hold : `vote round 1` →
@@ -71,8 +72,9 @@ integrated terminals, sending the digit key only when frontmost, unchanged, safe
 
 ```bash
 cd ~/Agent-dock/halo
+make freefall   # init Freefall submodule + build freefall/.venv/bin/freefall CLI
 make run        # cargo build --release, clang shell/trio.m, sign, install to ~/Applications/Halo.app, open
-make test       # Halo --self-test (30 GUI/terminal/safety checks) + cargo test --release
+make test       # Halo --self-test (61 GUI/terminal/safety checks) + cargo test --release
 ~/Applications/Halo.app/Contents/MacOS/Halo --dump-ax "Code - Insiders"   # dump live AX tree & detection result
 ```
 

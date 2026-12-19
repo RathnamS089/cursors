@@ -11,13 +11,28 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 pub fn freefall_bin() -> Option<PathBuf> {
-    let candidates = [
-        home().join("Agent-dock/freefall-fork/.venv/bin/freefall"),
+    let mut candidates = Vec::new();
+    if let Ok(explicit) = std::env::var("FREEFALL_BIN") {
+        if !explicit.trim().is_empty() {
+            candidates.push(PathBuf::from(explicit.trim()));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("freefall/.venv/bin/freefall"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().take(6) {
+            candidates.push(anc.join("freefall/.venv/bin/freefall"));
+        }
+    }
+    candidates.extend([
+        home().join("Agent-dock/halo/freefall/.venv/bin/freefall"),
+        home().join("cursors/freefall/.venv/bin/freefall"),
         home().join("freefall/.venv/bin/freefall"),
         home().join(".local/bin/freefall"),
         PathBuf::from("/opt/homebrew/bin/freefall"),
         PathBuf::from("/usr/local/bin/freefall"),
-    ];
+    ]);
     candidates.into_iter().find(|p| p.exists())
 }
 

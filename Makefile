@@ -9,12 +9,17 @@ CORE := target/release/libfixcore.a
 SIGN_ID ?= $(shell security find-identity -v -p codesigning 2>/dev/null | grep -m1 -E '"(Apple Development|Developer ID Application|Halo Dev)' | awk '{print $$2}')
 FRAMEWORKS := -framework Cocoa -framework QuartzCore -framework Speech -framework AVFoundation -framework Carbon
 
-.PHONY: app core install run test selftest clean
+.PHONY: app core freefall install run test selftest clean
 
 app: $(APP)
 
 core:
 	$(CARGO) build --release
+
+freefall:
+	git submodule update --init --recursive freefall
+	@if [ ! -x freefall/.venv/bin/python ]; then uv venv --python ">=3.12,<3.14" freefall/.venv || python3 -m venv freefall/.venv; fi
+	uv pip install --python freefall/.venv/bin/python -e freefall
 
 $(APP): core shell/trio.m shell/fixcore.h shell/cursors.h shell/Info.plist
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
