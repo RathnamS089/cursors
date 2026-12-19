@@ -6,9 +6,11 @@
 //! and argument. Its tail is put straight into each agent's prompt, so they look things up
 //! from what they decided before without a file search.
 
-use crate::agents::{label, run_agent, Access, RunOpts, AGENTS, DEFAULT_GEMINI_MODELS};
+use crate::agents::{label, run_agent_stream, Access, RunOpts, AGENTS, DEFAULT_GEMINI_MODELS};
+use crate::memory::{self, RankedPick};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -74,12 +76,16 @@ pub fn append(repo: &Path, text: &str) {
 fn prompt(a: &Ask, me: &str, repo: &Path) -> String {
     let mut s = String::new();
     s.push_str(&format!(
-        "You are {}, one of three agent cursors (Codex, Claude, Gemini) sitting on a code editor{}. \
+        "You are {}, one of three agent cursors (Codex, Claude, Gemini) in a code-editor swarm{}. \
          The editor or the coding agent in it is asking a multiple-choice question. Pick the best option for the project in {}.\n\n",
         label(me),
         if a.app.is_empty() { String::new() } else { format!(" ({})", a.app) },
         repo.display()
     ));
+    let shared_ctx = memory::query_prompt_context(repo, &a.question, me, 8);
+    if !shared_ctx.is_empty() {
+        s.push_str(&shared_ctx);
+    }
     let notes = tail(repo, 60);
     if !notes.trim().is_empty() {
         s.push_str("Shared handoff notes so far (your earlier decisions):\n---\n");
@@ -97,51 +103,168 @@ fn prompt(a: &Ask, me: &str, repo: &Path) -> String {
         }
         s.push_str("\nRead their reasons. Keep your pick or switch, and answer the strongest point against you.\n");
     }
-    s.push_str("\nDo not edit files or run commands. Reply with exactly two lines:\nPICK: <option number>\nWHY: <one short sentence>\n");
+    s.push_str("\nAnswer directly and fast from the question, options, and shared memory above. Do not edit files or run commands. Reply with concise lines:\nPICK: <option number>\nWHY: <one short sentence>\nCONFIDENCE: <1-100>\nMEMO: <optional one-line fact for shared memory>\n");
     s
 }
 
-fn parse(text: &str, n: usize) -> Option<(usize, String)> {
+fn parse_rich(text: &str, n: usize) -> Option<(usize, String, u32, Option<String>)> {
     let mut pick = None;
     let mut why = String::new();
+    let mut conf: u32 = 75;
+    let mut memo: Option<String> = None;
     for l in text.lines() {
-        let t = l.trim().trim_start_matches(['*', '#', ' ']);
+        let t = l.trim().trim_start_matches(['*', '#', '-', '>', ' ']);
         let up = t.to_uppercase();
         if up.starts_with("PICK") && pick.is_none() {
-            pick = t.chars().skip(4).collect::<String>().split(|c: char| !c.is_ascii_digit()).find(|x| !x.is_empty()).and_then(|x| x.parse().ok());
+            pick = t
+                .chars()
+                .skip(4)
+                .collect::<String>()
+                .split(|c: char| !c.is_ascii_digit())
+                .find(|x| !x.is_empty())
+                .and_then(|x| x.parse().ok());
         } else if up.starts_with("WHY") {
-            why = t[3..].trim_start_matches([':', ' ', '*']).trim().to_string();
+            why = t
+                .chars()
+                .skip(3)
+                .collect::<String>()
+                .trim_start_matches([':', ' ', '*', '-', '`'])
+                .trim_end_matches(['*', '`', ' '])
+                .trim()
+                .to_string();
+        } else if up.starts_with("CONFIDENCE") {
+            if let Some(c) = t
+                .chars()
+                .skip(10)
+                .collect::<String>()
+                .split(|c: char| !c.is_ascii_digit())
+                .find(|x| !x.is_empty())
+                .and_then(|x| x.parse::<u32>().ok())
+            {
+                conf = c.clamp(1, 100);
+            }
+        } else if up.starts_with("MEMO") || up.starts_with("FACT") {
+            let m = t
+                .chars()
+                .skip(4)
+                .collect::<String>()
+                .trim_start_matches([':', ' ', '*', '-', '`'])
+                .trim_end_matches(['*', '`', ' '])
+                .trim()
+                .to_string();
+            if m.len() >= 6 && !m.eq_ignore_ascii_case("none") && !m.eq_ignore_ascii_case("n/a") {
+                memo = Some(m.chars().take(200).collect());
+            }
         }
     }
-    pick.filter(|p| *p >= 1 && *p <= n).map(|p| (p, why.chars().take(160).collect()))
+    pick.filter(|p| *p >= 1 && *p <= n)
+        .map(|p| (p, why.chars().take(160).collect(), conf, memo))
+}
+
+#[cfg(test)]
+fn parse(text: &str, n: usize) -> Option<(usize, String)> {
+    parse_rich(text, n).map(|(p, w, _, _)| (p, w))
+}
+
+enum StreamMsg {
+    Status(String, String),
+    Done(String, Option<(usize, String, u32, Option<String>)>, String),
 }
 
 /// Ask all three at once; whoever answers within the time limit votes.
 pub fn vote(a: Ask) -> Value {
+    vote_stream(a, |_| {})
+}
+
+/// Like `vote`, invoking `on_event` immediately as each agent reports status, votes, or errors.
+pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
     let repo = repo_dir(&a.repo);
     let n = a.options.len();
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel::<StreamMsg>();
     for agent in AGENTS {
         let tx = tx.clone();
         let p = prompt(&a, agent, &repo);
         let repo = repo.clone();
         std::thread::spawn(move || {
-            let opts = RunOpts { fast: true, ..Default::default() };
-            let out = run_agent(agent, Access::Read, &repo, &p, None, DEFAULT_GEMINI_MODELS[0], &format!("trio-{agent}-{}", crate::util::new_id()), None, &opts);
-            let _ = tx.send((agent.to_string(), parse(&out.text, n), out.text));
+            let opts = RunOpts { fast: true, timeout_secs: Some(120), ..Default::default() };
+            let tx_st = tx.clone();
+            let out = run_agent_stream(
+                agent,
+                Access::Read,
+                &repo,
+                &p,
+                None,
+                DEFAULT_GEMINI_MODELS[0],
+                &format!("trio-{agent}-{}", crate::util::new_id()),
+                None,
+                &opts,
+                &mut |st| {
+                    let _ = tx_st.send(StreamMsg::Status(agent.to_string(), st.to_string()));
+                },
+            );
+            let _ = tx.send(StreamMsg::Done(agent.to_string(), parse_rich(&out.text, n), out.text));
         });
     }
     drop(tx);
-    let deadline = Instant::now() + Duration::from_secs(150);
+    let deadline = Instant::now() + Duration::from_secs(130);
     let mut votes = vec![];
     let mut errors = vec![];
+    let mut by_opt: HashMap<usize, (Vec<String>, f64)> = HashMap::new();
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         match rx.recv_timeout(left) {
-            Ok((agent, Some((pick, why)), _)) => votes.push(json!({ "agent": agent, "pick": pick, "why": why })),
-            Ok((agent, None, text)) => errors.push(json!({ "agent": agent, "error": text.chars().take(300).collect::<String>() })),
+            Ok(StreamMsg::Status(agent, status)) => {
+                on_event(&json!({ "event": "status", "agent": agent, "status": status }));
+            }
+            Ok(StreamMsg::Done(agent, Some((pick, why, conf, memo)), _)) => {
+                if let Some(m) = memo {
+                    memory::record_fact(&repo, "decision", &m, label(&agent));
+                }
+                let entry = by_opt.entry(pick).or_insert_with(|| (Vec::new(), 0.0));
+                entry.0.push(agent.clone());
+                entry.1 += conf as f64;
+                let ev = json!({ "event": "vote", "agent": agent, "pick": pick, "why": why, "confidence": conf });
+                on_event(&ev);
+                votes.push(json!({ "agent": agent, "pick": pick, "why": why, "confidence": conf }));
+            }
+            Ok(StreamMsg::Done(agent, None, text)) => {
+                let err: String = text.chars().take(300).collect();
+                let ev = json!({ "event": "error", "agent": agent, "error": err });
+                on_event(&ev);
+                errors.push(json!({ "agent": agent, "error": err }));
+            }
             Err(_) => break,
         }
     }
+
+    // Build Top-K ranked options (by vote count, then mean confidence).
+    let mut top_k: Vec<RankedPick> = by_opt
+        .into_iter()
+        .map(|(opt, (agents, conf_sum))| {
+            let cnt = agents.len();
+            let avg = if cnt > 0 { conf_sum / cnt as f64 } else { 0.0 };
+            RankedPick {
+                option: opt,
+                label: a.options.get(opt.saturating_sub(1)).cloned().unwrap_or_default(),
+                votes: cnt,
+                score: (cnt as f64) * 100.0 + avg,
+                agents,
+            }
+        })
+        .collect();
+    top_k.sort_by(|x, y| {
+        y.votes
+            .cmp(&x.votes)
+            .then(y.score.partial_cmp(&x.score).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let winner = top_k.first().map(|r| r.option);
+    if !top_k.is_empty() {
+        let summary = top_k
+            .first()
+            .map(|r| format!("option {} ({}/{}): {}", r.option, r.votes, votes.len().max(1), r.label))
+            .unwrap_or_default();
+        memory::record_decision(&repo, &a.question, &a.question, top_k.clone(), winner, &summary);
+    }
+
     // Log to the shared notebook.
     let round = if a.prior.is_empty() { 1 } else { 2 };
     let mut md = String::new();
@@ -154,13 +277,13 @@ pub fn vote(a: Ask) -> Value {
     }
     md.push_str(&format!("Round {round}:\n"));
     for v in &votes {
-        md.push_str(&format!("- {} → {}: {}\n", label(v["agent"].as_str().unwrap_or("")), v["pick"], v["why"].as_str().unwrap_or("")));
+        md.push_str(&format!("- {} → {} ({}%): {}\n", label(v["agent"].as_str().unwrap_or("")), v["pick"], v["confidence"].as_u64().unwrap_or(75), v["why"].as_str().unwrap_or("")));
     }
     for e in &errors {
         md.push_str(&format!("- {} gave no pick\n", label(e["agent"].as_str().unwrap_or(""))));
     }
     append(&repo, &md);
-    json!({ "votes": votes, "errors": errors, "handoff": handoff_path(&repo) })
+    json!({ "votes": votes, "errors": errors, "top_k": top_k, "handoff": handoff_path(&repo) })
 }
 
 /// Record the final outcome (picked, skipped for the person, …).
@@ -179,8 +302,28 @@ mod tests {
     #[test]
     fn parses_picks() {
         assert_eq!(parse("PICK: 2\nWHY: simpler", 3), Some((2, "simpler".into())));
-        assert_eq!(parse("**PICK:** option 3\n**WHY:** safe", 3), Some((3, "safe".into())));
+        assert_eq!(parse("**PICK:** option 3\n**WHY:** safe**", 3), Some((3, "safe".into())));
+        assert_eq!(parse("- PICK: #1\n- WHY: `local state`", 3), Some((1, "local state".into())));
         assert_eq!(parse("PICK: 7", 3), None);
         assert_eq!(parse("nothing", 3), None);
+    }
+
+    #[test]
+    fn prompt_includes_prior_round_arguments() {
+        let ask = Ask {
+            question: "Which cache?".into(),
+            options: vec!["Memory".into(), "SQLite".into()],
+            repo: "/tmp".into(),
+            app: "Terminal".into(),
+            prior: vec![
+                Vote { agent: "claude".into(), pick: 1, why: "fast".into() },
+                Vote { agent: "codex".into(), pick: 2, why: "persistent".into() },
+            ],
+        };
+        let p = prompt(&ask, "gemini", Path::new("/tmp"));
+        assert!(p.contains("Terminal"));
+        assert!(p.contains("Claude picked 1: fast"));
+        assert!(p.contains("Codex picked 2: persistent"));
+        assert!(p.contains("Do not edit files or run commands"));
     }
 }

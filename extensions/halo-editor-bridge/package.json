@@ -1,0 +1,25 @@
+{
+  "name": "halo-editor-bridge",
+  "displayName": "Halo Live Inline Editor Bridge",
+  "description": "Streams verified Halo Top-K ensemble edits inline using editor.edit() with red/green highlights and single-step Cmd+Z undo.",
+  "version": "0.1.0",
+  "publisher": "halo",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "haloBridge.clearHighlights",
+        "title": "Halo: Clear Inline Diff Highlights"
+      }
+    ]
+  }
+}

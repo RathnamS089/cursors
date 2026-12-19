@@ -77,9 +77,11 @@ static NSBezierPath *ACArrow(void) {
   NSString *who = i[@"name"] ?: @"Agent";
   NSString *model = [i[@"model"] isKindOfClass:NSString.class] ? i[@"model"] : nil;
   if (model.length) who = [who stringByAppendingFormat:@" (%@)", model.length > 18 ? [[model substringToIndex:17] stringByAppendingString:@"…"] : model];
-  NSString *t = [NSString stringWithFormat:@"%@ · %@ %@", who, i[@"verb"] ?: @"on",
-                                           [i[@"verb"] isEqual:@"running in"] ? (i[@"folder"] ?: i[@"file"])
-                                           : ([i[@"line"] isKindOfClass:NSNumber.class] ? [NSString stringWithFormat:@"%@:%@", i[@"file"], i[@"line"]] : i[@"file"])];
+  NSString *verb = i[@"verb"] ?: @"on";
+  NSString *target = [verb isEqual:@"running in"] ? (i[@"folder"] ?: i[@"file"] ?: @"")
+                     : ([i[@"line"] isKindOfClass:NSNumber.class] ? [NSString stringWithFormat:@"%@:%@", i[@"file"] ?: @"", i[@"line"]] : (i[@"file"] ?: @""));
+  NSString *t = target.length ? [NSString stringWithFormat:@"%@ · %@ %@", who, verb, target]
+                              : [NSString stringWithFormat:@"%@ · %@", who, verb];
   NSMutableArray *with = [NSMutableArray array];
   for (NSDictionary *w in i[@"with"]) if (w[@"name"]) [with addObject:w[@"name"]];
   if (with.count) t = [t stringByAppendingFormat:@"  + %@", [with componentsJoinedByString:@", "]];
@@ -98,9 +100,58 @@ static NSBezierPath *ACArrow(void) {
            NSShadowAttributeName : sh};
 }
 
++ (NSDictionary *)badgeAttrs:(NSDictionary *)i {
+  BOOL dark = [i[@"dark"] isKindOfClass:NSNumber.class] ? [i[@"dark"] boolValue] : [i[@"agent"] isEqual:@"codex"];
+  return @{NSFontAttributeName : [NSFont monospacedDigitSystemFontOfSize:10 weight:NSFontWeightBold],
+           NSForegroundColorAttributeName : dark ? [NSColor colorWithWhite:0.1 alpha:1] : NSColor.whiteColor};
+}
+
 + (NSSize)sizeFor:(NSDictionary *)i {
   NSSize ts = [[self tagText:i] sizeWithAttributes:[self tagAttrs:i]];
-  return NSMakeSize(MAX(kACGlyph, 24 + ceil(ts.width) + 18 + 4), kACGlyph + 22 + 4);
+  CGFloat extra = 0;
+  NSString *badge = [i[@"badge"] isKindOfClass:NSString.class] ? i[@"badge"] : nil;
+  if (badge.length) {
+    NSSize bs = [badge sizeWithAttributes:[self badgeAttrs:i]];
+    extra = ceil(bs.width) + 16;
+  }
+  return NSMakeSize(MAX(kACGlyph, 24 + ceil(ts.width) + extra + 18 + 4), kACGlyph + 22 + 4);
+}
+
+static void ACDrawCrown(void) {
+  [NSGraphicsContext saveGraphicsState];
+  NSAffineTransform *tx = [NSAffineTransform transform];
+  [tx translateXBy:26.0 yBy:10.5];
+  [tx rotateByDegrees:24.0];
+  [tx concat];
+
+  NSBezierPath *crown = [NSBezierPath bezierPath];
+  [crown moveToPoint:NSMakePoint(-6.2, 3.8)];
+  [crown lineToPoint:NSMakePoint(-7.2, -2.8)];
+  [crown lineToPoint:NSMakePoint(-2.8, 0.2)];
+  [crown lineToPoint:NSMakePoint(0.0, -4.4)];
+  [crown lineToPoint:NSMakePoint(2.8, 0.2)];
+  [crown lineToPoint:NSMakePoint(7.2, -2.8)];
+  [crown lineToPoint:NSMakePoint(6.2, 3.8)];
+  [crown closePath];
+  crown.lineJoinStyle = NSLineJoinStyleRound;
+
+  crown.lineWidth = 2.6;
+  [[NSColor colorWithWhite:0 alpha:0.55] setStroke];
+  [crown stroke];
+
+  NSGradient *gold = [[NSGradient alloc] initWithStartingColor:ACColor(@"#FFE266") endingColor:ACColor(@"#F0A500")];
+  [gold drawInBezierPath:crown angle:90];
+  crown.lineWidth = 0.8;
+  [ACColor(@"#9A6200") setStroke];
+  [crown stroke];
+
+  // Small pearls on the three tips.
+  [ACColor(@"#FFF5B8") setFill];
+  NSPoint tips[3] = {NSMakePoint(-7.2, -3.2), NSMakePoint(0.0, -4.9), NSMakePoint(7.2, -3.2)};
+  for (int k = 0; k < 3; k++) {
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(tips[k].x - 1.1, tips[k].y - 1.1, 2.2, 2.2)] fill];
+  }
+  [NSGraphicsContext restoreGraphicsState];
 }
 
 - (void)drawRect:(NSRect)r {
@@ -175,32 +226,80 @@ static NSBezierPath *ACArrow(void) {
     [arrow stroke];
   }
 
-  // Name tag under the tail: "Claude · editing api.ts  + Gemini".
+  if ([i[@"winner"] boolValue]) ACDrawCrown();
+
+  // Name tag under the tail: "Claude · #2 [2/3]" or "Claude · editing api.ts  + Gemini".
   NSString *text = [ACCursorView tagText:i];
   NSDictionary *at = [ACCursorView tagAttrs:i];
   NSSize ts = [text sizeWithAttributes:at];
-  NSRect pill = NSMakeRect(24, kACGlyph - 2, ceil(ts.width) + 18, 22);
+  NSString *badge = [i[@"badge"] isKindOfClass:NSString.class] ? i[@"badge"] : nil;
+  NSDictionary *bat = badge.length ? [ACCursorView badgeAttrs:i] : nil;
+  NSSize bs = badge.length ? [badge sizeWithAttributes:bat] : NSZeroSize;
+  CGFloat badgeW = badge.length ? ceil(bs.width) + 10 : 0;
+  CGFloat extra = badge.length ? badgeW + 6 : 0;
+  NSRect pill = NSMakeRect(24, kACGlyph - 2, ceil(ts.width) + extra + 18, 22);
   NSBezierPath *pp = [NSBezierPath bezierPathWithRoundedRect:pill xRadius:11 yRadius:11];
   ACFill(pp, c, 0);
-  pp.lineWidth = 1;
-  [[NSColor colorWithWhite:0 alpha:0.25] setStroke];
+  pp.lineWidth = [i[@"winner"] boolValue] ? 1.4 : 1;
+  [([i[@"winner"] boolValue] ? [ACColor(@"#FFE266") colorWithAlphaComponent:0.85] : [NSColor colorWithWhite:0 alpha:0.25]) setStroke];
   [pp stroke];
   [text drawAtPoint:NSMakePoint(pill.origin.x + 9, pill.origin.y + (22 - ts.height) / 2) withAttributes:at];
+  if (badge.length) {
+    BOOL dark = [i[@"dark"] isKindOfClass:NSNumber.class] ? [i[@"dark"] boolValue] : [i[@"agent"] isEqual:@"codex"];
+    NSRect br = NSMakeRect(NSMaxX(pill) - badgeW - 5, pill.origin.y + 3, badgeW, 16);
+    NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:br xRadius:8 yRadius:8];
+    [[NSColor colorWithWhite:0 alpha:dark ? 0.12 : 0.24] setFill];
+    [bp fill];
+    [badge drawAtPoint:NSMakePoint(br.origin.x + (badgeW - bs.width) / 2, br.origin.y + (16 - bs.height) / 2) withAttributes:bat];
+  }
 }
 @end
 
 #pragma mark - Placing the pointers
 
-// Code editors whose windows name the open file in their title.
+// Strictly code editors only (cursors stay inside code editors and never monitor other apps/tabs).
+// Supports VS Code, Antigravity, JetBrains IDEs, Zed, Cursor, Grok IDE, Windsurf, Xcode, Sublime, Nova, etc.
 static BOOL ACIsEditor(NSString *bundle, NSString *name) {
   static NSArray *bundles, *names;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
-    bundles = @[ @"com.microsoft.VSCode", @"com.microsoft.VSCodeInsiders", @"com.vscodium", @"com.todesktop.230313mzl4w4u92",
-                 @"com.exafunction.windsurf", @"dev.zed.Zed", @"dev.zed.Zed-Preview", @"com.apple.dt.Xcode",
-                 @"com.google.antigravity", @"com.sublimetext.4", @"com.panic.Nova", @"com.jetbrains." ];
-    names = @[ @"Code", @"Cursor", @"Windsurf", @"Zed", @"Xcode", @"Antigravity", @"Sublime Text", @"Nova", @"IntelliJ IDEA",
-               @"PyCharm", @"WebStorm", @"GoLand", @"RustRover", @"CLion", @"Android Studio", @"Fleet" ];
+    bundles = @[ @"com.microsoft.VSCode", @"com.microsoft.VSCodeInsiders", @"com.vscodium",
+                 @"com.todesktop.230313mzl4w4u92", @"com.cursor.Cursor",
+                 @"com.exafunction.windsurf", @"dev.zed.Zed", @"dev.zed.Zed-Preview",
+                 @"com.apple.dt.Xcode", @"com.google.antigravity", @"com.google.android.studio",
+                 @"com.sublimetext.4", @"com.sublimetext.3", @"com.panic.Nova",
+                 @"com.jetbrains.", @"ai.x.grok", @"com.xai.grok", @"com.grok.",
+                 @"com.trae.app", @"dev.kiro.", @"com.voideditor." ];
+    names = @[ @"Code", @"Code - Insiders", @"Visual Studio Code", @"VSCodium", @"Cursor",
+               @"Windsurf", @"Zed", @"Zed Preview", @"Xcode", @"Antigravity", @"Sublime Text", @"Nova",
+               @"Grok", @"Grok IDE", @"Grok Code", @"Trae", @"Kiro", @"Void",
+               @"IntelliJ IDEA", @"IntelliJ IDEA CE", @"PyCharm", @"PyCharm CE", @"WebStorm", @"GoLand",
+               @"RustRover", @"CLion", @"PhpStorm", @"RubyMine", @"Rider", @"DataGrip", @"DataSpell",
+               @"Aqua", @"Android Studio", @"Fleet", @"JetBrains Fleet" ];
+  });
+  NSString *b = bundle ?: @"";
+  NSString *n = name ?: @"";
+  for (NSString *prefix in bundles) if ([b hasPrefix:prefix]) return YES;
+  if ([names containsObject:n]) return YES;
+  NSString *nl = n.lowercaseString;
+  NSString *bl = b.lowercaseString;
+  if ([nl containsString:@"grok"] && ([nl containsString:@"ide"] || [nl containsString:@"code"] || [bl containsString:@"ide"] || [bl containsString:@"code"])) return YES;
+  if ([nl containsString:@"jetbrains"] || [nl containsString:@"intellij"] || [nl containsString:@"pycharm"] ||
+      [nl containsString:@"webstorm"] || [nl containsString:@"rustrover"] || [nl containsString:@"goland"] ||
+      [nl containsString:@"clion"] || [nl containsString:@"phpstorm"] || [nl containsString:@"rubymine"] ||
+      [nl containsString:@"datagrip"] || [nl containsString:@"android studio"]) return YES;
+  return NO;
+}
+
+// Terminal apps where Claude Code or Codex run interactively.
+static BOOL ACIsTerminal(NSString *bundle, NSString *name) {
+  static NSArray *bundles, *names;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    bundles = @[ @"com.apple.Terminal", @"com.googlecode.iterm2", @"com.mitchellh.ghostty",
+                 @"dev.warp.Warp-Stable", @"dev.warp.Warp", @"com.github.wez.wezterm",
+                 @"org.alacritty", @"net.kovidgoyal.kitty", @"co.zeit.hyper", @"com.raphaelamorim.rio" ];
+    names = @[ @"Terminal", @"iTerm2", @"iTerm", @"Ghostty", @"Warp", @"WezTerm", @"Alacritty", @"kitty", @"Kitty", @"Hyper", @"Rio" ];
   });
   for (NSString *b in bundles) if ([bundle hasPrefix:b]) return YES;
   return [names containsObject:name ?: @""];
@@ -274,7 +373,8 @@ static NSArray *ACWindows(NSArray **allOut) {
     NSDictionary *e = @{@"b" : [NSValue valueWithRect:NSRectFromCGRect(b)], @"pid" : @(pid), @"bundle" : app.bundleIdentifier ?: @"",
                         @"title" : [w[(id)kCGWindowName] isKindOfClass:NSString.class] ? w[(id)kCGWindowName] : @""};
     [all addObject:e];
-    if (ACIsEditor(app.bundleIdentifier, app.localizedName ?: w[(id)kCGWindowOwnerName])) [eds addObject:e];
+    NSString *owner = app.localizedName ?: w[(id)kCGWindowOwnerName];
+    if (ACIsEditor(app.bundleIdentifier, owner)) [eds addObject:e];
   }
   if (list) CFRelease(list);
   if (allOut) *allOut = all;
@@ -286,22 +386,35 @@ static BOOL ACTitleHas(NSString *title, NSString *word) {
 }
 
 // Open `path` at `line` in the editor app `bundle`, through the editor's own way of opening a
-// file at a line. NO when that editor has none (the pointer still shows).
+// file at a line. Supports VS Code, Antigravity, Cursor, Zed, Windsurf, Grok IDE, JetBrains IDEs,
+// Xcode, and Sublime Text. NO when that editor has none (the pointer still shows).
 static BOOL ACReveal(NSString *bundle, NSString *path, long line) {
-  NSDictionary *schemes = @{@"com.microsoft.VSCode" : @"vscode", @"com.microsoft.VSCodeInsiders" : @"vscode-insiders",
-                            @"com.vscodium" : @"vscodium", @"com.todesktop.230313mzl4w4u92" : @"cursor",
-                            @"com.exafunction.windsurf" : @"windsurf", @"com.google.antigravity" : @"antigravity",
-                            @"dev.zed.Zed" : @"zed", @"dev.zed.Zed-Preview" : @"zed"};
+  if (!bundle.length || !path.length) return NO;
+  if (line < 1) line = 1;
+  NSDictionary *schemes = @{@"com.microsoft.VSCode" : @"vscode",
+                            @"com.microsoft.VSCodeInsiders" : @"vscode-insiders",
+                            @"com.vscodium" : @"vscodium",
+                            @"com.todesktop.230313mzl4w4u92" : @"cursor",
+                            @"com.cursor.Cursor" : @"cursor",
+                            @"com.exafunction.windsurf" : @"windsurf",
+                            @"com.google.antigravity" : @"antigravity",
+                            @"dev.zed.Zed" : @"zed",
+                            @"dev.zed.Zed-Preview" : @"zed",
+                            @"ai.x.grok" : @"grok",
+                            @"com.xai.grok" : @"grok",
+                            @"com.trae.app" : @"trae"};
   NSString *scheme = schemes[bundle];
+  if (!scheme && [bundle.lowercaseString containsString:@"grok"]) scheme = @"grok";
   NSString *enc = [path stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet];
   if (scheme && enc) {
     NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"%@://file%@:%ld:1", scheme, enc, line]];
     NSURL *app = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:bundle];
-    if (!u || !app) return NO;
-    NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
-    cfg.activates = NO;
-    [NSWorkspace.sharedWorkspace openURLs:@[ u ] withApplicationAtURL:app configuration:cfg completionHandler:nil];
-    return YES;
+    if (u && app) {
+      NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+      cfg.activates = NO;
+      [NSWorkspace.sharedWorkspace openURLs:@[ u ] withApplicationAtURL:app configuration:cfg completionHandler:nil];
+      return YES;
+    }
   }
   NSString *tool = nil;
   NSArray *args = nil;
@@ -312,6 +425,14 @@ static BOOL ACReveal(NSString *bundle, NSString *path, long line) {
     NSURL *app = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:bundle];
     tool = [app.path stringByAppendingPathComponent:@"Contents/SharedSupport/bin/subl"];
     args = @[ [NSString stringWithFormat:@"%@:%ld", path, line] ];
+  } else if ([bundle hasPrefix:@"com.jetbrains."] || [bundle isEqual:@"com.google.android.studio"]) {
+    // JetBrains IDEs accept `--line <N> <path>` on their main bundle executable and open in the running window.
+    NSURL *appURL = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:bundle];
+    NSBundle *jb = appURL ? [NSBundle bundleWithURL:appURL] : nil;
+    if (jb.executablePath.length) {
+      tool = jb.executablePath;
+      args = @[ @"--line", [NSString stringWithFormat:@"%ld", line], path ];
+    }
   }
   if (!tool || ![NSFileManager.defaultManager isExecutableFileAtPath:tool]) return NO;
   NSTask *t = [[NSTask alloc] init];
@@ -319,6 +440,47 @@ static BOOL ACReveal(NSString *bundle, NSString *path, long line) {
   t.arguments = args;
   t.standardOutput = t.standardError = NSFileHandle.fileHandleWithNullDevice;
   return [t launchAndReturnError:nil];
+}
+
+// Open a native side-by-side red/green Diff tab inside the frontmost IDE (VS Code, Cursor, Antigravity,
+// Windsurf, VSCodium, Grok IDE, JetBrains IDEs) so the user can actively view every change live.
+// Falls back cleanly to ACReveal(bundle, afterPath, line) on editors without a diff CLI (Zed, Xcode, Sublime).
+static BOOL ACOpenDiff(NSString *bundle, NSString *beforePath, NSString *afterPath, long line) {
+  if (!bundle.length || !afterPath.length) return NO;
+  NSFileManager *fm = NSFileManager.defaultManager;
+  if (!beforePath.length || ![fm fileExistsAtPath:beforePath] || ![fm fileExistsAtPath:afterPath]) {
+    return ACReveal(bundle, afterPath, line);
+  }
+  NSURL *appURL = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:bundle];
+  NSString *tool = nil;
+  NSArray<NSString *> *args = nil;
+
+  if ([bundle hasPrefix:@"com.jetbrains."] || [bundle isEqual:@"com.google.android.studio"]) {
+    NSBundle *jb = appURL ? [NSBundle bundleWithURL:appURL] : nil;
+    if (jb.executablePath.length && [fm isExecutableFileAtPath:jb.executablePath]) {
+      tool = jb.executablePath;
+      args = @[ @"diff", beforePath, afterPath ];
+    }
+  } else if (appURL) {
+    NSString *binDir = [appURL.path stringByAppendingPathComponent:@"Contents/Resources/app/bin"];
+    NSArray<NSString *> *candidates = @[ @"code", @"code-insiders", @"codium", @"cursor", @"windsurf", @"antigravity", @"grok", @"trae" ];
+    for (NSString *c in candidates) {
+      NSString *p = [binDir stringByAppendingPathComponent:c];
+      if ([fm isExecutableFileAtPath:p]) {
+        tool = p;
+        args = @[ @"--reuse-window", @"--diff", beforePath, afterPath ];
+        break;
+      }
+    }
+  }
+  if (tool && args) {
+    NSTask *t = [[NSTask alloc] init];
+    t.executableURL = [NSURL fileURLWithPath:tool];
+    t.arguments = args;
+    t.standardOutput = t.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if ([t launchAndReturnError:nil]) return YES;
+  }
+  return ACReveal(bundle, afterPath, line);
 }
 
 // The editor's text caret on screen (top-left origin), when macOS lets Halo read it.
@@ -424,32 +586,39 @@ static NSArray *ACAXElements(pid_t pid, NSRect win) {
   return out;
 }
 
-// A tap: a ring that grows and fades at the pointer's tip.
+// A tap: a ring that grows and fades at the pointer's tip (double golden ring for the winner).
 static void ACTap(NSPanel *p) {
   NSView *v = p.contentView;
   v.wantsLayer = YES;
-  CAShapeLayer *ring = [CAShapeLayer layer];
-  CGFloat r = 9;
-  // The view is flipped for drawing, the layer is not: tip at (kACTipX, height - kACTipY).
-  CGPoint c = CGPointMake(kACTipX, v.bounds.size.height - kACTipY);
-  ring.frame = CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r);
-  ring.path = CGPathCreateWithEllipseInRect(CGRectMake(0, 0, 2 * r, 2 * r), NULL);
-  ring.fillColor = NSColor.clearColor.CGColor;
-  NSArray *cols = ACColors(((ACCursorView *)v).info[@"colors"]);
+  NSDictionary *info = ((ACCursorView *)v).info;
+  BOOL winner = [info[@"winner"] boolValue];
+  NSArray *cols = ACColors(info[@"colors"]);
   NSColor *rc = cols.firstObject ?: NSColor.whiteColor;
-  ring.strokeColor = rc.CGColor;
-  ring.lineWidth = 2.5;
-  [v.layer addSublayer:ring];
-  CABasicAnimation *g = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-  g.fromValue = @0.3; g.toValue = @1.1;
-  CABasicAnimation *f = [CABasicAnimation animationWithKeyPath:@"opacity"];
-  f.fromValue = @1; f.toValue = @0;
-  CAAnimationGroup *grp = [CAAnimationGroup animation];
-  grp.animations = @[ g, f ];
-  grp.duration = 0.5;
-  ring.opacity = 0;
-  [ring addAnimation:grp forKey:@"tap"];
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [ring removeFromSuperlayer]; });
+  CGPoint c = CGPointMake(kACTipX, v.bounds.size.height - kACTipY);
+  int count = winner ? 2 : 1;
+  for (int k = 0; k < count; k++) {
+    CAShapeLayer *ring = [CAShapeLayer layer];
+    CGFloat r = k == 0 ? 9 : 11;
+    ring.frame = CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r);
+    CGPathRef path = CGPathCreateWithEllipseInRect(CGRectMake(0, 0, 2 * r, 2 * r), NULL);
+    ring.path = path;
+    CGPathRelease(path);
+    ring.fillColor = NSColor.clearColor.CGColor;
+    ring.strokeColor = (k == 0 ? rc : ACColor(@"#FFE266")).CGColor;
+    ring.lineWidth = k == 0 ? 2.5 : 2.0;
+    [v.layer addSublayer:ring];
+    CABasicAnimation *g = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    g.fromValue = @0.3; g.toValue = k == 0 ? @1.15 : @1.55;
+    CABasicAnimation *f = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    f.fromValue = @1; f.toValue = @0;
+    CAAnimationGroup *grp = [CAAnimationGroup animation];
+    grp.animations = @[ g, f ];
+    grp.duration = k == 0 ? 0.5 : 0.65;
+    if (k == 1) grp.beginTime = CACurrentMediaTime() + 0.08;
+    ring.opacity = 0;
+    [ring addAnimation:grp forKey:@"tap"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.85 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [ring removeFromSuperlayer]; });
+  }
 }
 
 // Where an agent's pointer goes next: each agent on its own clock and its own random walk inside

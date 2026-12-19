@@ -12,12 +12,21 @@ use std::time::Duration;
 
 pub fn freefall_bin() -> Option<PathBuf> {
     let candidates = [
+        home().join("Agent-dock/freefall-fork/.venv/bin/freefall"),
         home().join("freefall/.venv/bin/freefall"),
         home().join(".local/bin/freefall"),
         PathBuf::from("/opt/homebrew/bin/freefall"),
         PathBuf::from("/usr/local/bin/freefall"),
     ];
     candidates.into_iter().find(|p| p.exists())
+}
+
+/// Availability of Freefall (open-source fast device/editor control backend).
+pub fn status_json() -> Value {
+    match freefall_bin() {
+        Some(p) => json!({ "available": true, "bin": p.to_string_lossy() }),
+        None => json!({ "available": false, "bin": null }),
+    }
 }
 
 /// Ask Freefall for its latest frame with the `freefall_observe` tool.

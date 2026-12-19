@@ -1,5 +1,5 @@
 # Build Halo.app: the Rust core (cargo) linked into the Objective-C shell (clang).
-# Needs rustup's cargo (Homebrew's cargo on this Mac is broken) and the Command Line Tools.
+# Needs rustup's cargo and the Xcode Command Line Tools.
 CARGO ?= $(HOME)/.cargo/bin/cargo
 APP := build/Halo.app
 CORE := target/release/libfixcore.a
@@ -9,7 +9,7 @@ CORE := target/release/libfixcore.a
 SIGN_ID ?= $(shell security find-identity -v -p codesigning 2>/dev/null | grep -m1 -E '"(Apple Development|Developer ID Application|Halo Dev)' | awk '{print $$2}')
 FRAMEWORKS := -framework Cocoa -framework QuartzCore -framework Speech -framework AVFoundation -framework Carbon
 
-.PHONY: app core install run test clean snapshot check
+.PHONY: app core install run test selftest clean
 
 app: $(APP)
 
@@ -31,22 +31,10 @@ install: app
 run: install
 	open "$(HOME)/Applications/Halo.app"
 
-# Offscreen layout check: builds the panel with made-up data in each mode and writes PNGs.
-# Starts no agents, no screen capture, no microphone or speech.
-SHOTS ?= $(HOME)/Agent-dock/fix-this-shots
-# Replays the real Codex, Gemini and Claude logs on this Mac (counts only; nothing is copied).
-realtest:
-	~/.cargo/bin/cargo test --release realtest -- --ignored --nocapture --test-threads=1
+selftest: app
+	"$(APP)/Contents/MacOS/Halo" --self-test
 
-# Sends ⌘A ⌘C ⌘X ⌘V ⌘Z ⇧⌘Z to the real panel off screen and checks the composer (keeps your clipboard).
-check: app
-	build/Halo.app/Contents/MacOS/Halo --check-edit
-
-snapshot: app
-	mkdir -p "$(SHOTS)"
-	"$(APP)/Contents/MacOS/Halo" --snapshot "$(SHOTS)"
-
-test:
+test: selftest
 	$(CARGO) test --release
 
 clean:

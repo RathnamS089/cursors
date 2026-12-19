@@ -951,70 +951,20 @@ pub fn hosts() -> HashSet<String> {
 }
 
 fn idle_ms() -> u128 {
-    crate::engine::watch_idle_mins().max(1) as u128 * 60_000
+    10 * 60_000
 }
 
-/// Agents with a task in progress right now (what the screen may look at).
+/// Agents with a task in progress right now.
 pub fn working(now: u128) -> Vec<String> {
     let h = hosts();
     sessions(None).into_iter().filter(|s| active(s, now, idle_ms(), h.contains(&s.agent))).map(|s| s.agent).collect()
 }
 
-/// Everything Watch shows: a trace in the timeline's format (one root span per agent lane,
-/// steps under it, each step marked same/different) and per-agent stats.
-pub fn snapshot(repo: Option<&str>, now: u128) -> Value {
-    let mut sessions: Vec<Session> = sessions(repo).into_iter().filter(|s| now.saturating_sub(s.last_event) < 24 * 60 * 60 * 1000).collect();
-    let note = crate::help::merge_screen(&mut sessions, now);
-    let h = hosts();
-    let on: Vec<String> = sessions.iter().filter(|s| s.agent != "claude-app" && active(s, now, idle_ms(), h.contains(&s.agent))).map(|s| s.agent.clone()).collect();
-    for s in sessions.iter_mut() {
-        if !crate::help::allowed(&s.agent, &on) {
-            s.screen_wait = false; // a prompt seen during a finished task is not waiting any more
-        }
-    }
-    let mut v = build(&sessions, &current_goals(), now);
-    add_gate(&mut v, &on, &h);
-    crate::auto::consider(&sessions, &v, now);
-    crate::auto::add(&mut v, now);
-    crate::help::consider(&v);
-    add_help(&mut v, note);
-    v
-}
-
-/// Watching or paused, overall and per agent (`host_open`, `watching`).
-pub fn add_gate(v: &mut Value, on: &[String], hosts: &HashSet<String>) {
-    if let Some(agents) = v["agents"].as_array_mut() {
-        for a in agents {
-            let name = a["agent"].as_str().unwrap_or("").to_string();
-            let key = if name == "claude-app" { "claude".to_string() } else { name.clone() };
-            a["watching"] = json!(on.contains(&key));
-            a["host_open"] = json!(hosts.contains(&key));
-        }
-    }
-    v["gate"] = json!({ "watching": !on.is_empty(), "agents": on, "idle_mins": crate::engine::watch_idle_mins() });
-}
-
-/// Agents whose logs moved in the last two minutes, newest first (for telling which terminal
-/// is whose when its title does not say).
+/// Agents whose logs moved in the last two minutes, newest first.
 pub fn recent(now: u128) -> Vec<String> {
     let mut s: Vec<Session> = sessions(None).into_iter().filter(|s| now.saturating_sub(s.last_event) < ACTIVE_MS).collect();
     s.sort_by(|a, b| b.last_event.cmp(&a.last_event));
     s.into_iter().map(|s| s.agent).collect()
-}
-
-/// Suggestions, sent/dismissed counts and the screen's note, added to a snapshot.
-fn add_help(v: &mut Value, note: Option<String>) {
-    let (open, sent, dismissed) = crate::help::state();
-    if let Some(agents) = v["agents"].as_array_mut() {
-        for a in agents {
-            let name = a["agent"].as_str().unwrap_or("").to_string();
-            a["sent"] = json!(sent.get(&name).copied().unwrap_or(0));
-            a["dismissed"] = json!(dismissed.get(&name).copied().unwrap_or(0));
-        }
-    }
-    v["suggestions"] = Value::Array(open.iter().map(crate::help::suggestion_json).collect());
-    v["screen"] = json!({ "note": note, "interval_s": crate::engine::watch_screen_secs() });
-    v["conversations"] = crate::converse::list_json();
 }
 
 /// Which steps break which goals: (session index, step index) -> goal ids.
@@ -1152,128 +1102,6 @@ pub fn build(sessions: &[Session], goals: &[Goal], now: u128) -> Value {
 }
 
 
-
-/// Made-up sessions for the layout snapshot: three agents on one bug, some agreement,
-/// a goal broken, one agent stuck. Reads no logs.
-pub fn fixture(now: u128) -> Value {
-    let t = now.saturating_sub(6 * 60 * 1000);
-    let sec = |n: u128| t + n * 1000;
-    let step = |start: u128, end: u128, kind: &'static str, label: &str, key: Option<&str>, ok: Option<bool>| Step {
-        start, end: Some(end), kind, label: label.into(), key: key.map(String::from), ok, ..Default::default()
-    };
-    let mut claude = Session { agent: "claude".into(), cwd: Some("/work/shop".into()), model: Some("claude".into()), ..Default::default() };
-    for st in [
-        step(sec(0), sec(0), "prompt", "your prompt", None, None),
-        step(sec(2), sec(40), "think", "thinking", None, None),
-        step(sec(40), sec(48), "tool", "read cart.ts", None, Some(true)),
-        step(sec(48), sec(95), "edit", "edit cart.ts", Some("/work/shop/src/cart.ts"), Some(true)),
-        step(sec(95), sec(160), "command", "pnpm test", Some("pnpm test"), Some(true)),
-        step(sec(160), sec(220), "think", "thinking", None, None),
-    ] {
-        claude.push(st);
-    }
-    claude.steps.push(Step { start: sec(220), kind: "edit", label: "edit checkout.ts".into(), key: Some("/work/shop/src/checkout.ts".into()), ..Default::default() });
-    claude.files.push("/work/shop/src/checkout.ts".into());
-    claude.tests_pass = 1;
-    claude.commands = 1;
-    (claude.tokens_in, claude.tokens_out, claude.tokens_cached, claude.cost_usd) = (48_200, 6_900, 210_000, Some(0.84));
-    claude.last_event = now.saturating_sub(20_000);
-
-    let mut codex = Session { agent: "codex".into(), cwd: Some("/work/shop".into()), model: Some("gpt".into()), ..Default::default() };
-    for st in [
-        step(sec(0), sec(0), "prompt", "your prompt", None, None),
-        step(sec(1), sec(25), "think", "thinking", None, None),
-        step(sec(25), sec(70), "edit", "edit cart.ts", Some("/work/shop/src/cart.ts"), Some(true)),
-        step(sec(70), sec(110), "command", "npm test", Some("npm test"), Some(false)),
-        step(sec(110), sec(150), "command", "npm test", Some("npm test"), Some(false)),
-        step(sec(150), sec(200), "command", "npm test", Some("npm test"), Some(false)),
-        step(sec(200), sec(260), "think", "thinking", None, None),
-    ] {
-        let (k, ok) = (st.key.clone(), st.ok);
-        codex.push(st);
-        if ok == Some(false) {
-            *codex.fails.entry(k.unwrap_or_default()).or_default() += 1;
-            codex.tests_fail += 1;
-            codex.errors += 1;
-        }
-    }
-    (codex.tokens_in, codex.tokens_out, codex.tokens_cached) = (31_000, 4_100, 90_000);
-    codex.last_event = now.saturating_sub(70_000);
-
-    let mut gemini = Session { agent: "gemini".into(), model: Some("gemini".into()), ..Default::default() };
-    for st in [
-        step(sec(0), sec(0), "prompt", "your prompt", None, None),
-        step(sec(3), sec(30), "think", "thinking", None, None),
-        step(sec(30), sec(80), "edit", "edit price.ts", Some("/work/shop/src/price.ts"), Some(true)),
-        step(sec(80), sec(140), "command", "pnpm test", Some("pnpm test"), Some(true)),
-        step(sec(140), sec(150), "think", "thinking", None, None),
-    ] {
-        gemini.push(st);
-    }
-    gemini.tests_pass = 1;
-    gemini.idle = true;
-    (gemini.tokens_in, gemini.tokens_out, gemini.tokens_cached) = (22_000, 2_700, 0);
-    gemini.last_event = sec(150);
-
-    // The Claude desktop app: seen on screen only, asking for approval.
-    let mut seen = HashMap::new();
-    seen.insert("claude-app".to_string(), vec![crate::help::Sighting { at: sec(250), what: "approval" }]);
-    let mut sessions = vec![claude, codex, gemini];
-    crate::help::merge(&mut sessions, &seen, now);
-
-    let goals = [Goal { id: 1, text: "use pnpm, not npm".into(), agents: vec![], created: sec(5) }];
-    let mut v = build(&sessions, &goals, now);
-    v["suggestions"] = json!([{
-        "id": 1, "agent": "codex", "kind": "stuck", "reason": "looks stuck: `npm test` failed 3×", "state": "ready",
-        "diagnosis": "Codex keeps running npm test, but this repo uses pnpm, so the workspace packages never resolve.",
-        "message": "Stop using npm. Run pnpm install, then pnpm test, and fix the first failing test only.",
-        "note": null,
-    }]);
-    if let Some(agents) = v["agents"].as_array_mut() {
-        for a in agents {
-            let n = if a["agent"] == "claude" { 1 } else { 0 };
-            a["sent"] = json!(n);
-            a["dismissed"] = json!(0);
-        }
-    }
-    v["screen"] = json!({ "note": null, "interval_s": 5 });
-    let on = vec!["codex".to_string(), "claude".to_string()];
-    let hosts: HashSet<String> = ["codex", "claude", "gemini"].iter().map(|s| s.to_string()).collect();
-    add_gate(&mut v, &on, &hosts);
-    v["auto"] = json!({ "on": true, "enabled": true, "paused": false, "this_hour": 2, "cap": 10, "note": null });
-    if let Some(agents) = v["agents"].as_array_mut() {
-        for a in agents {
-            a["talks"] = json!(if a["agent"] == "gemini" { 0 } else { 2 });
-        }
-    }
-    let lanes: Vec<(String, u64)> = v["trace"]["spans"].as_array().map(|s| s.iter().filter(|x| x["kind"] == "agent").filter_map(|x| Some((x["id"].as_str()?.to_string(), x["start_ms"].as_u64()?))).collect()).unwrap_or_default();
-    if let (Some(c), Some(l)) = (lanes.iter().find(|x| x.0 == "codex-lane"), lanes.iter().find(|x| x.0 == "claude-lane")) {
-        let at = c.1.max(l.1) + 60_000;
-        if let Some(spans) = v["trace"]["spans"].as_array_mut() {
-            spans.push(json!({ "id": "talk-0-a", "parent_id": "codex-lane", "label": "→ Claude Code", "kind": "talk", "status": "ok", "start_ms": at, "end_ms": at, "detail": "Halo passed this to Claude Code", "short": "auto-talk", "attempt": 1, "link": "talk-0-b" }));
-            spans.push(json!({ "id": "talk-0-b", "parent_id": "claude-lane", "label": "from Codex", "kind": "talk", "status": "ok", "start_ms": at, "end_ms": at, "detail": "from Codex through Halo", "short": "auto-talk", "attempt": 1, "link": "talk-0-a" }));
-        }
-    }
-    v["conversations"] = json!([{
-        "id": 2, "agent": "codex", "goal": "Claude Code reviews Codex's change", "relay_from": "claude", "channel": "auto", "kind": "review",
-        "state": "waiting", "note": null, "max_turns": 6, "replies": 2,
-        "turns": [
-            {"who": "claude", "text": "CHANGES: cart.ts rounds the total before applying the discount, so 3 × $0.10 with 10% off comes out $0.30 instead of $0.27, and the test only checks whole dollars.", "at": now - 80_000},
-            {"who": "halo", "text": "x", "shown": "Passed Claude Code's findings to Codex", "at": now - 75_000},
-            {"who": "codex", "text": "Moved the rounding after the discount and added a cents test. 14/14 pass.", "at": now - 20_000},
-            {"who": "halo", "text": "x", "shown": "Asked Claude Code to review again (round 2)", "at": now - 18_000}
-        ]
-    }, {
-        "id": 1, "agent": "codex", "goal": "also add a --json flag to list", "relay_from": null, "channel": "cli",
-        "state": "waiting", "note": null, "max_turns": 6, "replies": 1,
-        "turns": [
-            {"who": "you", "text": "also add a --json flag to list", "at": now - 90_000},
-            {"who": "codex", "text": "Added `--json` to `list`: it prints the todos as a JSON array. I didn't add a test for it yet.", "at": now - 60_000},
-            {"who": "halo", "text": "Add a test for list --json, then run the whole test suite.", "at": now - 55_000}
-        ]
-    }]);
-    v
-}
 
 #[cfg(test)]
 mod tests {
@@ -1483,13 +1311,4 @@ mod tests {
         assert_eq!(out["goals"][0]["violations"].as_array().unwrap().len(), 1);
     }
 
-    #[test]
-    fn fixture_builds() {
-        let v = fixture(parse_time(T).unwrap() + 60 * 60 * 1000);
-        assert_eq!(v["agents"].as_array().unwrap().len(), 4);
-        assert_eq!(v["agents"][3]["agent"], "claude-app");
-        assert_eq!(v["agents"][3]["state"], "waiting on you (prompt on screen)");
-        assert!(v["agents"][1]["stuck"].as_str().unwrap().contains("failed 3×"));
-        assert!(!v["goals"][0]["violations"].as_array().unwrap().is_empty());
-    }
 }

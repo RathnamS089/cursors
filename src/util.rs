@@ -55,14 +55,25 @@ pub fn sub_dir(name: &str) -> PathBuf {
 }
 
 /// A GUI app starts with a bare PATH, and the agent CLIs live in ~/.local/bin and Homebrew.
-/// API keys are removed so every CLI uses its own sign-in (Claude, ChatGPT, Google), never a paid key.
+/// All API keys and proxy overrides are removed so every CLI uses its own OAuth sign-in
+/// (Claude, ChatGPT, Google), never a paid API key.
 pub fn agent_env(cmd: &mut Command) -> &mut Command {
     let path = format!(
         "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         home().display()
     );
     cmd.env("PATH", path);
-    for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+    for k in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_API_KEY",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ] {
         cmd.env_remove(k);
     }
     cmd
@@ -136,7 +147,7 @@ pub fn run_lines(mut cmd: Command, timeout: Duration, log: Option<&Path>, on_lin
                 timed_out = true;
                 break child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
             }
-            Ok(None) => thread::sleep(Duration::from_millis(100)),
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
             Err(_) => break -1,
         }
     };

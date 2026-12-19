@@ -17,6 +17,21 @@ pub fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Like `git`, but preserves exact raw stdout (critical for unified diffs so `git apply`
+/// never fails with "corrupt patch" from trimmed trailing newlines or blank context lines).
+pub fn git_raw(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("/usr/bin/git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
 /// The top folder of the repo that holds `path`, if it is a git repo with at least one commit.
 pub fn repo_root(path: &Path) -> Result<PathBuf, String> {
     let top = git(path, &["rev-parse", "--show-toplevel"]).map_err(|_| "That folder is not in a git repo.".to_string())?;
@@ -43,9 +58,9 @@ pub fn add_worktree(repo: &Path, wt: &Path, branch: &str, base: &str) -> Result<
     git(repo, &["worktree", "add", "-q", "-b", branch, &wt.to_string_lossy(), base]).map(|_| ())
 }
 
-/// Commit everything the agent changed. Returns the new commit, or None if nothing changed.
+/// Commit everything the agent changed (excluding `.halo/` scratch state). Returns the new commit, or None.
 pub fn commit_all(wt: &Path, agent_label: &str, agent: &str, title: &str) -> Result<Option<String>, String> {
-    git(wt, &["add", "-A"])?;
+    git(wt, &["add", "-A", "--", ".", ":!.halo"])?;
     if git(wt, &["diff", "--cached", "--name-only"])?.is_empty() {
         return Ok(None);
     }
@@ -62,7 +77,7 @@ pub fn changed_files(wt: &Path, base_commit: &str) -> Vec<String> {
 }
 
 pub fn diff(wt: &Path, base_commit: &str) -> String {
-    git(wt, &["diff", &format!("{base_commit}..HEAD")]).unwrap_or_default()
+    git_raw(wt, &["diff", "--binary", &format!("{base_commit}..HEAD")]).unwrap_or_default()
 }
 
 pub fn shortstat(wt: &Path, base_commit: &str) -> String {

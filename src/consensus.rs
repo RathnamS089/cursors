@@ -195,13 +195,21 @@ fn push(e: Event) {
     v.push(e);
 }
 
-/// Pointers for recent events, in cursors.rs's format.
+fn agent_colors(agent: &str) -> &'static [&'static str] {
+    match agent {
+        "claude" => &["#E8743B"],
+        "gemini" => &["#4285F4", "#EA4335", "#FBBC05", "#34A853"],
+        _ => &["#FFFFFF"],
+    }
+}
+
+/// Pointers for recent events.
 pub fn pointers(now: u128) -> Vec<Value> {
     let v = events().lock().unwrap();
     v.iter()
         .filter(|e| now.saturating_sub(e.at) < EVENT_MS)
         .map(|e| {
-            let colors: Vec<&str> = e.agents.iter().flat_map(|a| crate::cursors::colors(a)).collect();
+            let colors: Vec<&str> = e.agents.iter().flat_map(|a| agent_colors(a)).copied().collect();
             let name = e.agents.iter().map(|a| label(a)).collect::<Vec<_>>().join(" + ");
             let file = Path::new(&e.path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
             json!({

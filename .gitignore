@@ -1,2 +1,4 @@
 /target
 /build
+/.halo
+.DS_Store
