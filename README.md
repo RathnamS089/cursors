@@ -37,8 +37,8 @@ Halo is a native desktop app (**macOS `Halo.app`** in Objective-C + Rust core, a
 
 ### macOS
 
-#### Option A — Install Prebuilt Release (`Halo-macos-arm64.zip`)
-1. Download **`Halo-macos-arm64.zip`** from the [Releases](https://github.com/RathnamS089/cursors/releases) page (or from the latest PR workflow artifacts under **Actions → Release Builds (macOS & Windows)**).
+#### Option A — Install Prebuilt Release (`Halo-macos-arm64.zip` or `Halo-macos-x64.zip`)
+1. Download **`Halo-macos-arm64.zip`** (Apple Silicon) or **`Halo-macos-x64.zip`** (Intel Mac `x86_64`) from the [Releases](https://github.com/RathnamS089/cursors/releases) page (or from the latest workflow artifacts under **Actions → Release Builds (macOS & Windows)**).
 2. Unzip and move `Halo.app` to `~/Applications/`:
    ```bash
    unzip Halo-macos-arm64.zip -d Halo-macos
@@ -70,8 +70,8 @@ make run
 
 ### Windows
 
-#### Option A — Install Prebuilt Release (`Halo-windows-x64.zip`)
-1. Download **`Halo-windows-x64.zip`** from the [Releases](https://github.com/RathnamS089/cursors/releases) page (or from the latest PR workflow artifacts under **Actions → Release Builds (macOS & Windows)**).
+#### Option A — Install Prebuilt Release (`Halo-windows-x64.zip` or `Halo-windows-x86.zip`)
+1. Download **`Halo-windows-x64.zip`** (64-bit `x86_64`) or **`Halo-windows-x86.zip`** (32-bit `x86`) from the [Releases](https://github.com/RathnamS089/cursors/releases) page (or from the latest workflow artifacts under **Actions → Release Builds (macOS & Windows)**).
 2. Extract the archive (for example to `C:\Tools\Halo` or `%LOCALAPPDATA%\Halo`):
    ```powershell
    Expand-Archive -Path .\Halo-windows-x64.zip -DestinationPath "$env:LOCALAPPDATA\Halo" -Force
@@ -145,7 +145,7 @@ cargo test --release                  # Runs all Rust unit tests
 .\scripts\package-release.ps1         # Builds, tests, and packages dist\Halo-windows-x64.zip + SHA256
 ```
 
-GitHub Actions (`.github/workflows/release.yml`) automatically builds and tests both **macOS (`Halo-macos-arm64.zip`)** and **Windows (`Halo-windows-x64.zip`)** release archives on every Pull Request and version tag (`v*`).
+GitHub Actions (`.github/workflows/release.yml`) automatically builds and tests **macOS Apple Silicon (`Halo-macos-arm64.zip`)**, **macOS Intel (`Halo-macos-x64.zip`)**, **Windows 64-bit (`Halo-windows-x64.zip`)**, and **Windows 32-bit (`Halo-windows-x86.zip`)** release archives on every Pull Request and version tag (`v*`).
 
 Run a single 3-agent swarm round directly from the terminal:
 
