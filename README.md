@@ -2,16 +2,30 @@
 
 **Three live agent cursors — Claude, Codex, and Gemini — working together strictly inside your code IDE (macOS & Windows).**
 
-Halo is a native desktop app (**macOS `Halo.app`** in Objective-C + Rust core, and **Windows `halo.exe`** native Win32 layered overlay + Rust core) that renders three independent, physics-driven agent cursors directly over your active code IDE. They collaborate as a parallel ensemble swarm with a single shared context memory, resolve coding decisions via Top-K consensus, stream verified diffs inline into your editor, and pair OS Accessibility with [Freefall](https://github.com/RathnamS089/halo) (`freefall mcp`).
+Halo is a native desktop app (**macOS `Halo.app`** in Objective-C + Rust core, and **Windows `halo.exe`** native Win32 layered overlay + Rust core) that renders three independent, physics-driven agent cursors directly over your active code IDE. They collaborate as a parallel ensemble swarm with a single shared context memory, resolve coding decisions via Top-K consensus, display verified diffs in your editor, and pair OS Accessibility with [Freefall](https://github.com/RathnamS089/halo) (`freefall mcp`).
 
 ## Features
 
 - **Smooth Free-Roam Cursor Kinematics (120 Hz ProMotion on macOS · 60 FPS on Windows)** — Each agent has its own color (**Codex** white, **Claude** orange `#E8743B`, **Gemini** Google four-color), spawns inside the frontmost code IDE, roams smoothly with spring-damper steering and soft repulsion, and glides onto picks or active edit lines.
 - **Code IDEs Only (Strict Confinement)** — Cursors and overlays stay strictly inside active code IDE windows (VS Code, VS Code Insiders, Cursor, Windsurf, Zed, Grok IDE, JetBrains IDEs, Visual Studio, Xcode, Sublime Text, Nova, standalone Antigravity IDE), hide instantaneously when switching to chat apps (including Antigravity desktop App), browsers, terminals, or other Spaces, clamp the full cursor + status pill inside IDE bounds, and skip `AXTabGroup`/`AXTab` so concurrent tabs are never monitored.
-- **Fast Parallel 3-Agent Ensemble & Top-K Consensus** — Runs Claude Code (`claude -p`), Codex (`codex exec --ephemeral --ignore-user-config --ignore-rules -c approval_policy="never"` with inlined target file context), and Gemini (`agy -p`) in parallel in isolated git worktrees, shares a single deduplicated context memory (`<repo>/.halo/context.json` + `<repo>/.halo/handoff.md`), ranks proposals/patches by agreement and confidence, and only accepts edits when Top-K consensus and tests pass.
-- **Live Inline Editing & Native Diffs** — Streams verified Top-K hunks directly into open editors via the included [Halo Live Inline Editor Bridge](extensions/halo-editor-bridge/) (`editor.edit()` with inline red/green diff highlights and native `⌘Z` undo for VS Code / Insiders / Cursor / Antigravity / Grok IDE) with automatic fallback to native IDE side-by-side diff tabs and progressive file streaming for JetBrains / Zed / Xcode.
+- **Three-agent consensus** — Claude, Codex and Gemini vote independently. Two matching votes or concrete edits end collection immediately.
+- **Verified edits and native diffs** — Halo tests the candidate in a detached worktree, checks the live checkpoint and applies one Git patch. The macOS cursor animation and diff views are visual only.
 - **OAuth-Only (Zero API Keys)** — Uses each CLI's own browser OAuth login (`claude`, `codex`, `agy`) and strips API key / custom base-URL environment variables so no API keys are required or accepted.
 - **Freefall MCP Backend Included** — Bundles Freefall as a git submodule (`freefall/`) and auto-detects `freefall/.venv/bin/freefall` (or `FREEFALL_BIN` / global installs) for `freefall mcp` screen observation alongside native macOS Accessibility.
+
+## Ensemble runtime
+
+- **Vote** uses `trio::vote_stream` with read-only permissions. A single response cannot authorize a choice.
+- **Fast edit** is the default for a focused UTF-8 file up to 48,000 bytes. Each provider receives the same bounded context and proposes an exact replacement. If the patches differ, Halo selects one candidate or asks one provider to implement a proposal. A different provider must approve the actual diff.
+- **Full ensemble** runs three isolated implementations for broad tasks, repair rounds or `HALO_MODE=full`. Automatic application requires identical patches from two providers.
+
+Halo uses a private Git index to snapshot on-disk changes, including staged files, deletions and non-ignored untracked files outside `.halo/`. Save editor buffers first. The checkpoint is a local Git object and may contain untracked content. Only use trusted repositories because verification runs `cargo test` in the checkout. A missing, timed-out or failing check holds the edit. The workspace guard checks HEAD and the snapshot again before `git apply --index` with a disposable index. Git checks all hunks together. This does not lock external editors or provide a filesystem transaction across files.
+
+The runtime lives in the calling process. Repeated FFI calls reuse detached worktrees and compatible read-only Claude stream-json, Codex app-server and Gemini ACP sessions. Idle entries expire after ten minutes. Claude retains conversation history, so reuse requires the same workspace and prompt. Set `HALO_WARM=0` to use one-shot CLIs. Edits and incompatible transports use the OAuth CLI paths. Freefall capture stays outside vote and edit execution.
+
+Routine decisions are local. For disagreement or repair, set `SwarmReq.coordinator` to `native`, `antigravity` (default Gemini Neon advice), or `extension:<id>` with a host callback registered through `swarm::register_coordinator`. Advice cannot authorize application.
+
+Stream events include a run ID, sequence and elapsed milliseconds. The final `timings` object reports elapsed time to startup, first activity, first proposal and quorum, plus Git preparation, verification, application, cancellation and total milliseconds. Missing milestones are null. Local append-only JSONL journals in `$HALO_HOME/journal` (default `~/.halo/journal`) can contain source snippets and task text.
 
 ## Safety Rules
 
@@ -164,7 +178,10 @@ shell/
 src/
   bin/halo.rs      Windows native Win32 layered-overlay + tray desktop app (halo.exe) & cross-platform self-test
   lib.rs           C FFI entrypoints (trio, swarm, OAuth status, Freefall status)
-  swarm.rs         3-agent parallel ensemble coordinator, Top-K ranking, atomic patch & hunk streaming
+  swarm.rs         Ensemble modes, Top-K ranking, verification and guarded application
+  runtime.rs       Worker lifecycle, timings and event journals
+  warm.rs          Read-only provider transports and session pooling
+  workspace.rs     Private Git indexes, checkpoints and detached worktrees
   trio.rs          Parallel choice voting and .halo/handoff.md recording
   memory.rs        Shared context memory (<repo>/.halo/context.json) and @mention parser
   consensus.rs     Diff hunk clustering and per-agent summaries

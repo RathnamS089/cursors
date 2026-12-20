@@ -2547,37 +2547,15 @@ static int TDumpAX(NSString *target, NSString *outPath);
 }
 
 // Check if the Halo VS Code/Cursor/Antigravity/Grok IDE companion extension is active in `repo`.
-static BOOL TBridgeIsAlive(NSString *repo) {
-  NSString *p = [repo stringByAppendingPathComponent:@".halo/bridge-alive.json"];
-  NSData *d = [NSData dataWithContentsOfFile:p];
-  if (!d) return NO;
-  NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-  if (![j isKindOfClass:NSDictionary.class]) return NO;
-  double tsMs = [j[@"ts_ms"] doubleValue];
-  double nowMs = [[NSDate date] timeIntervalSince1970] * 1000.0;
-  return tsMs > 0 && fabs(nowMs - tsMs) < 35000.0;
-}
-
-// Stream verified Top-K hunks cleanly into the open editor:
-// 1) If the Halo companion extension is live in VS Code/Antigravity/Cursor/Grok IDE, delegates to
-//    `editor.edit()` via `.halo/editor-stream.json` for smooth inline red/green highlights + Cmd+Z undo.
-// 2) Otherwise streams the verified hunk progressively line-by-line onto disk (~90ms/line) while
-//    gliding the winning cursor down the canvas (zero auto-brace collisions on JetBrains/Zed/VS Code!),
-//    then opens the native IDE side-by-side diff tab.
+// Animate only the cursor. The core has already applied the verified patch.
 - (void)showAppliedDiffs:(NSArray<NSDictionary *> *)diffs winner:(NSString *)winner badge:(NSString *)badge duration:(double)secs {
   if (!diffs.count || ![self isFrontEditorLive]) return;
   NSDictionary *first = diffs[0];
   NSString *rel = [first[@"file"] isKindOfClass:NSString.class] ? first[@"file"] : @"";
-  NSString *before = [first[@"before"] isKindOfClass:NSString.class] ? first[@"before"] : @"";
   NSString *after = [first[@"after"] isKindOfClass:NSString.class] ? first[@"after"] : @"";
   NSString *patch = [first[@"patch"] isKindOfClass:NSString.class] ? first[@"patch"] : @"";
   NSString *author = [first[@"agent"] isKindOfClass:NSString.class] ? first[@"agent"] : (winner ?: @"claude");
   long ln = [first[@"line"] longValue] ?: 1;
-  NSInteger startLine = [first[@"start_line"] integerValue];
-  NSInteger oldEndLine = [first[@"old_end_line"] integerValue];
-  NSArray<NSString *> *remLines = [first[@"removed_lines"] isKindOfClass:NSArray.class] ? first[@"removed_lines"] : @[];
-  NSArray<NSString *> *addLines = [first[@"added_lines"] isKindOfClass:NSArray.class] ? first[@"added_lines"] : @[];
-  NSArray<NSDictionary *> *streamHunks = [first[@"stream_hunks"] isKindOfClass:NSArray.class] ? first[@"stream_hunks"] : @[];
   NSInteger added = [first[@"added"] integerValue];
   NSInteger removed = [first[@"removed"] integerValue];
   NSString *who = winner ?: author;
@@ -2591,41 +2569,12 @@ static BOOL TBridgeIsAlive(NSString *repo) {
       [self.appBundleId hasPrefix:@"com.jetbrains."] || [self.appBundleId isEqual:@"com.google.android.studio"] ||
       [self.appBundleId.lowercaseString containsString:@"grok"]);
 
-  // Capture verified final bytes before progressive animation so final file is ALWAYS 100% verified.
-  NSData *verifiedFinalData = after.length ? [NSData dataWithContentsOfFile:after] : nil;
-  NSString *beforeStr = before.length ? [NSString stringWithContentsOfFile:before encoding:NSUTF8StringEncoding error:nil] : nil;
-  NSUInteger totalStreamLines = 0;
-  for (NSDictionary *h in streamHunks) totalStreamLines += [h[@"added"] count];
-  if (totalStreamLines == 0) totalStreamLines = addLines.count;
-  BOOL canStreamBridge = (self.editorWriteEnabled && verifiedFinalData.length > 0 && beforeStr != nil && (streamHunks.count > 0 || addLines.count > 0));
-  BOOL canStreamDisk = (self.editorWriteEnabled && verifiedFinalData.length > 0 && beforeStr != nil && addLines.count > 0 && addLines.count <= 24);
-  BOOL bridgeLive = hasNativeDiffIDE && TBridgeIsAlive(self.repo);
-
   NSRect surfaceFrame = self.lastCodeSurface ? [self.lastCodeSurface[@"frame"] rectValue] : self.win;
   NSPoint baseTip = NSMakePoint(NSMinX(surfaceFrame) + surfaceFrame.size.width * 0.42,
                                 NSMinY(surfaceFrame) + surfaceFrame.size.height * 0.36);
 
-  if (canStreamBridge && bridgeLive) {
-    // Path 1: Native VS Code / Code - Insiders / Antigravity / Cursor / Grok IDE companion extension (`editor.edit()`).
-    [beforeStr writeToFile:after atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    NSString *streamId = [NSString stringWithFormat:@"st-%lld", (long long)([[NSDate date] timeIntervalSince1970] * 1000.0)];
-    NSDictionary *payload = @{
-      @"id" : streamId,
-      @"file" : rel,
-      @"after" : after,
-      @"start_line" : @(startLine),
-      @"old_end_line" : @(oldEndLine),
-      @"removed" : remLines,
-      @"added" : addLines,
-      @"hunks" : streamHunks,
-      @"agent" : who,
-      @"badge" : badge ?: @""
-    };
-    NSData *pj = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-    NSString *streamPath = [self.repo stringByAppendingPathComponent:@".halo/editor-stream.json"];
-    [pj writeToFile:streamPath atomically:YES];
-
-    NSUInteger steps = MIN(MAX(totalStreamLines, (NSUInteger)3), (NSUInteger)18);
+  {
+    NSUInteger steps = MIN(MAX(added, 3L), 18L);
     for (NSUInteger k = 0; k < steps; k++) {
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((0.25 + k * 0.085) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (![self isFrontEditorLive]) return;
@@ -2633,77 +2582,14 @@ static BOOL TBridgeIsAlive(NSString *repo) {
         [self move:who to:pt status:[NSString stringWithFormat:@"writing %@:%ld", shortName, (long)(ln + (long)k)] badge:badge winner:YES live:YES then:nil];
       });
     }
-    double finishDelay = 0.55 + steps * 0.085 + streamHunks.count * 0.22;
+    double finishDelay = 0.55 + steps * 0.085;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(finishDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
       if (![self isFrontEditorLive]) return;
       if (self.panels[who]) ACTap(self.panels[who]);
       [self setCursorStyle:who status:[NSString stringWithFormat:@"wrote %@ +%ld/-%ld", shortName, (long)added, (long)removed] badge:badge winner:YES live:NO];
     });
-    // Guarantee verified final bytes on disk even if the extension had unsaved state.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((finishDelay + 1.8) * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-      NSData *cur = [NSData dataWithContentsOfFile:after];
-      if (![cur isEqualToData:verifiedFinalData]) {
-        [verifiedFinalData writeToFile:after atomically:YES];
-      }
-    });
-    return;
   }
 
-  if (canStreamDisk) {
-    // Path 2: Progressive line-by-line streaming to disk (zero extensions, works across JetBrains, Zed, VS Code, etc.).
-    NSString *bundle = self.appBundleId;
-    if (bundle.length) {
-      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        ACReveal(bundle, after, ln);
-      });
-    }
-    NSArray<NSString *> *bLines = [beforeStr componentsSeparatedByString:@"\n"];
-    NSUInteger prefCount = (NSUInteger)MAX(0, MIN(startLine, (NSInteger)bLines.count));
-    NSUInteger suffStart = (NSUInteger)MAX((NSInteger)prefCount, MIN(oldEndLine, (NSInteger)bLines.count));
-    NSArray<NSString *> *prefix = [bLines subarrayWithRange:NSMakeRange(0, prefCount)];
-    NSArray<NSString *> *suffix = suffStart < bLines.count ? [bLines subarrayWithRange:NSMakeRange(suffStart, bLines.count - suffStart)] : @[];
-    NSUInteger totalNew = addLines.count;
-    NSUInteger steps = MIN(totalNew, (NSUInteger)14);
-
-    for (NSUInteger step = 1; step <= steps; step++) {
-      NSUInteger take = (step == steps) ? totalNew : (NSUInteger)ceil((double)totalNew * (double)step / (double)steps);
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((step * 0.095) * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (step == steps) {
-          [verifiedFinalData writeToFile:after atomically:YES];
-        } else {
-          NSMutableArray<NSString *> *cur = [NSMutableArray arrayWithArray:prefix];
-          [cur addObjectsFromArray:[addLines subarrayWithRange:NSMakeRange(0, take)]];
-          [cur addObjectsFromArray:suffix];
-          NSString *joined = [cur componentsJoinedByString:@"\n"];
-          [joined writeToFile:after atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-          if (![self isFrontEditorLive]) return;
-          NSPoint pt = NSMakePoint(baseTip.x + (step % 3) * 14.0, baseTip.y + step * 14.0);
-          [self move:who to:pt status:[NSString stringWithFormat:@"writing %@:%ld", shortName, (long)(ln + (long)take - 1)] badge:badge winner:YES live:YES then:nil];
-        });
-      });
-    }
-    double doneAt = (steps + 1) * 0.095 + 0.15;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(doneAt * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-      if (![self isFrontEditorLive]) return;
-      if (self.panels[who]) ACTap(self.panels[who]);
-      [self setCursorStyle:who status:[NSString stringWithFormat:@"wrote %@ +%ld/-%ld", shortName, (long)added, (long)removed] badge:badge winner:YES live:NO];
-      if (self.liveDiffEnabled && hasNativeDiffIDE && after.length && before.length) {
-        NSString *b = self.appBundleId;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-          ACOpenDiff(b, before, after, ln);
-        });
-      } else if (self.liveDiffEnabled && !hasNativeDiffIDE && patch.length) {
-        [self.diffPanel showDiff:patch title:[NSString stringWithFormat:@"%@ (%@)", shortName, AgentName(author)]
-                           agent:author added:added removed:removed inWindow:self.win];
-        self.diffUntil = secs > 0 ? [NSDate dateWithTimeIntervalSinceNow:secs] : [NSDate distantFuture];
-      }
-    });
-    return;
-  }
-
-  // Fallback for multi-hunk / large edits: open native IDE diff tab directly (or compact diff card on Zed/Xcode).
   if (self.liveDiffEnabled) {
     if (hasNativeDiffIDE && after.length) {
       NSString *bundle = self.appBundleId;
@@ -2835,7 +2721,6 @@ static BOOL TBridgeIsAlive(NSString *repo) {
   NSArray *props = [res[@"proposals"] isKindOfClass:NSArray.class] ? res[@"proposals"] : @[];
   NSDictionary *verify = [res[@"verify"] isKindOfClass:NSDictionary.class] ? res[@"verify"] : nil;
   int qRounds = [res[@"quarrel_rounds"] intValue];
-  NSString *editorCode = [res[@"editor_code"] isKindOfClass:NSString.class] ? res[@"editor_code"] : @"";
 
   if (topK.count) {
     NSDictionary *top1 = topK[0];
@@ -2850,7 +2735,7 @@ static BOOL TBridgeIsAlive(NSString *repo) {
     }
     NSString *titleHdr = accepted
         ? [NSString stringWithFormat:@"✓ Accepted · Top-1 (%ld/%lu agree)%@\n", (long)agreedVotes, (unsigned long)MAX(props.count, (NSUInteger)1), qRounds >= 2 ? @" · R2" : @""]
-        : @"✗ Held — no Top-K agreement\n";
+        : (agreedVotes >= 2 ? @"Held · no verified edit applied\n" : @"Held · no Top-K agreement\n");
     NSMutableArray *parts = [NSMutableArray arrayWithObject:@[ @"", titleHdr, @YES ]];
     for (NSDictionary *item in topK) {
       NSArray *ags = [item[@"agents"] isKindOfClass:NSArray.class] ? item[@"agents"] : @[];
@@ -2883,13 +2768,6 @@ static BOOL TBridgeIsAlive(NSString *repo) {
       NSMutableArray *names = [NSMutableArray array];
       for (NSString *ag in topAgents) [names addObject:AgentName(ag)];
       NSString *label = top1[@"label"];
-      if (writeToEditor && self.editorWriteEnabled && !TIsZeusRepo(self.repo) && applied.count == 0 && editorCode.length) {
-        NSString *payload = [NSString stringWithFormat:@"\n%@\n", editorCode];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-          [self writeCodeInEditor:payload by:winner badge:badge retries:0];
-        });
-        return;
-      }
       if (self.chatWriteEnabled && self.lastChatComposer) {
         NSString *chatMsg = [NSString stringWithFormat:@"[Halo Top-1 Accepted · %@ (%@)]: %@",
                              [names componentsJoinedByString:@"+"], badge, TCompactLine(label, 140)];
@@ -3368,9 +3246,13 @@ static NSDictionary *TScanTextAreas(NSArray *textAreas, NSRect win) {
     if ([kind isEqual:@"applied"]) {
       NSArray *diffs = [ev[@"diffs"] isKindOfClass:NSArray.class] ? ev[@"diffs"] : @[];
       if (diffs.count) {
-        rctx.verifyBanner = @"⏳ Agreed patch applied · testing…";
+        rctx.verifyBanner = @"✓ Verified patch applied";
         [self renderSwarmBubble:rctx];
       }
+      return;
+    } else if ([kind isEqual:@"application_failed"]) {
+      rctx.verifyBanner = @"Held · could not apply verified patch";
+      [self renderSwarmBubble:rctx];
       return;
     } else if ([kind isEqual:@"rollback"]) {
       NSString *reason = TCompactLine([ev[@"reason"] isKindOfClass:NSString.class] ? ev[@"reason"] : @"build failed", 38);
@@ -3542,9 +3424,9 @@ static NSDictionary *TScanTextAreas(NSArray *textAreas, NSRect win) {
     return;
   }
   BOOL unanimous = byPick.count == 1;
-  BOOL majority = byPick[top].count * 2 > votes.count;
+  BOOL majority = byPick[top].count >= 2;
   NSString *clicker = majority ? ([byPick[top] containsObject:@"claude"] ? @"claude" : byPick[top].firstObject) : nil;
-  BOOL winnerDecided = majority && (unanimous || round >= 2);
+  BOOL winnerDecided = majority;
 
   // Move each cursor cleanly onto its pick, showing the vote count badge (e.g. "2/3") and winner crown!
   for (NSNumber *pk in byPick) {
@@ -3562,7 +3444,7 @@ static NSDictionary *TScanTextAreas(NSArray *textAreas, NSRect win) {
   for (NSDictionary *v in votes) [lines addObject:@[ v[@"agent"], [NSString stringWithFormat:@"%@ → %@: ", AgentName(v[@"agent"]), v[@"pick"]], v[@"why"] ?: @"" ]];
   NSPoint near = [self bubbleAnchorFor:opts];
 
-  if (!unanimous && round == 1) {
+  if (!majority && !unanimous && round == 1) {
     // They differ: argue it out.
     NSMutableArray *b = [NSMutableArray arrayWithObject:@[ @"", @"They disagree. Arguing it out…\n", @YES ]];
     for (NSArray *l in lines) [b addObject:@[ l[0], [NSString stringWithFormat:@"%@%@\n", l[1], l[2]], @NO ]];

@@ -1,14 +1,6 @@
-//! Agent Swarm Coordinator (Claude Code threads + Freefall fast action model).
-//!
-//! When the main coding agent is running in the active code editor (or `@claude`/`@codex`/`@gemini`
-//! mentions appear in `handoff.md`), Codex, Claude and Gemini act as a 3-agent swarm:
-//! - All three share ONE single context memory (`src/memory.rs`, `<repo>/.halo/context.json`) for
-//!   fast lookups and claim-based deduplication.
-//! - Each agent runs in parallel, writes its own report file (`<repo>/.halo/<agent>.md`) and
-//!   optional code edits in its own isolated git worktree.
-//! - Results are ranked via Top-K consensus (k-medoids diff clustering + confidence/agreement
-//!   scoring), the Top-K clean patches/decisions go forward, and new facts are indexed back into
-//!   the shared context memory + `<repo>/.halo/handoff.md`.
+//! Three independent opinions share a checkpoint. Editing requires either two
+//! identical patches or an independent review of the selected implementation.
+//! Only a passing isolated build may advance to guarded application.
 
 use crate::agents::{label, run_agent_stream, Access, RunOpts, AGENTS, DEFAULT_GEMINI_MODELS};
 use crate::consensus;
@@ -384,6 +376,46 @@ fn parse_agent_output(text: &str) -> (String, u32, Vec<String>) {
     (p, c, f)
 }
 
+fn patch_path() -> PathBuf {
+    crate::util::sub_dir("patches").join(format!("{}-{}.patch", std::process::id(), new_id()))
+}
+fn verify_candidate(repo: &Path, base: &str, p: &AgentProposal) -> Result<VerifyResult, String> {
+    let w = crate::workspace::Lease::get(repo, base)?;
+    let patch = patch_path();
+    std::fs::write(&patch, &p.diff).map_err(|e| e.to_string())?;
+    let result = git::git(&w.path, &["apply", "--index", &patch.to_string_lossy()]);
+    let _ = std::fs::remove_file(patch);
+    result?;
+    Ok(verify_repo(&w.path))
+}
+
+pub type Coordinator = fn(&Path, &str) -> Option<String>;
+static EXTENSIONS: std::sync::Mutex<Vec<(String, Coordinator)>> = std::sync::Mutex::new(Vec::new());
+pub fn register_coordinator(id: &str, callback: Coordinator) {
+    let mut registry = EXTENSIONS.lock().unwrap();
+    registry.retain(|(key, _)| key != id);
+    registry.push((id.into(), callback));
+}
+fn coordinate(name: &str, repo: &Path, context: &str, emit: &mut dyn FnMut(&Value)) -> Option<String> {
+    match name {
+        "native" => None,
+        "antigravity" => ask_one(
+            "gemini",
+            repo,
+            &format!("Read only. Suggest a single repair or resolve disagreement in 100 words: {context}"),
+            Access::Read,
+            false,
+            emit,
+        )
+        .ok(),
+        _ => {
+            let id = name.strip_prefix("extension:")?;
+            let callback = EXTENSIONS.lock().unwrap().iter().find(|(key, _)| key == id)?.1;
+            callback(repo, context)
+        }
+    }
+}
+
 fn verify_repo(repo: &Path) -> VerifyResult {
     let cargo = home()
         .join(".cargo")
@@ -407,7 +439,7 @@ fn verify_repo(repo: &Path) -> VerifyResult {
 
     let Some(manifest_path) = manifest else {
         return VerifyResult {
-            ok: true,
+            ok: false,
             ran: false,
             summary: "no build check configured".into(),
             stderr: String::new(),
@@ -415,11 +447,12 @@ fn verify_repo(repo: &Path) -> VerifyResult {
     };
 
     let mut cmd = Command::new(&cargo_bin);
+    cmd.env("CARGO_TARGET_DIR", repo.join("target"));
     hide_console(&mut cmd);
     cmd.current_dir(repo)
         .args(["test", "--manifest-path"])
         .arg(&manifest_path)
-        .args(["--lib", "--quiet"]);
+        .arg("--quiet");
     let out = run_lines(cmd, Duration::from_secs(45), None, &mut |_| {});
     if out.code == 0 && !out.timed_out {
         return VerifyResult {
@@ -435,19 +468,34 @@ fn verify_repo(repo: &Path) -> VerifyResult {
         .lines()
         .filter(|l| {
             let ll = l.to_lowercase();
-            ll.contains("error") || ll.contains("failed") || ll.contains("panicked") || l.trim_start().starts_with("-->")
+            ll.contains("error")
+                || ll.contains("failed")
+                || ll.contains("panicked")
+                || l.trim_start().starts_with("-->")
         })
         .take(18)
         .collect();
     let snippet = if err_lines.is_empty() {
-        out.text.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
+        out.text
+            .lines()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n")
     } else {
         err_lines.join("\n")
     };
     let short_reason = err_lines
         .first()
         .copied()
-        .unwrap_or(if out.timed_out { "cargo test timed out" } else { "cargo test failed" })
+        .unwrap_or(if out.timed_out {
+            "cargo test timed out"
+        } else {
+            "cargo test failed"
+        })
         .chars()
         .take(140)
         .collect::<String>();
@@ -455,7 +503,11 @@ fn verify_repo(repo: &Path) -> VerifyResult {
     VerifyResult {
         ok: false,
         ran: true,
-        summary: short_reason,
+        summary: if out.timed_out {
+            "cargo test timed out".into()
+        } else {
+            short_reason
+        },
         stderr: snippet.chars().take(1200).collect(),
     }
 }
@@ -485,16 +537,6 @@ fn extract_hunk_anchors(diff: &str, agent: &str) -> Vec<Value> {
         }
     }
     out
-}
-
-fn extract_added_snippet(diff: &str) -> String {
-    let lines: Vec<&str> = diff
-        .lines()
-        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-        .map(|l| &l[1..])
-        .take(18)
-        .collect();
-    lines.join("\n").trim().to_string()
 }
 
 fn diff_stats(diff: &str) -> (usize, usize) {
@@ -635,7 +677,7 @@ fn compute_line_change(before_path: Option<&Path>, after_path: &Path) -> (usize,
 
 fn save_before_snapshot(repo: &Path, rel_file: &str) -> Option<PathBuf> {
     let src = repo.join(rel_file);
-    let dir = repo.join(".halo").join("before");
+    let dir = repo.join(".halo").join("before").join(new_id());
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(repo.join(".halo").join(".gitignore"), "*\n");
     let safe_name = rel_file.replace(['/', '\\'], "__");
@@ -670,6 +712,9 @@ fn text_similarity(a: &str, b: &str) -> f64 {
 
 /// Rank agent proposals into Top-K candidates by agreement cluster size, concrete edits, and confidence.
 pub fn rank_top_k(proposals: &[AgentProposal], k: usize) -> Vec<RankedPick> {
+    rank(proposals, k, false)
+}
+fn rank(proposals: &[AgentProposal], k: usize, editing: bool) -> Vec<RankedPick> {
     let mut used = vec![false; proposals.len()];
     let mut clusters: Vec<Vec<usize>> = Vec::new();
     for i in 0..proposals.len() {
@@ -682,18 +727,15 @@ pub fn rank_top_k(proposals: &[AgentProposal], k: usize) -> Vec<RankedPick> {
             if used[j] {
                 continue;
             }
-            let same_file = !proposals[i].files.is_empty()
-                && proposals[i].files.iter().any(|f| proposals[j].files.contains(f));
-            let sim = text_similarity(&proposals[i].proposal, &proposals[j].proposal);
-            let code_sim = if same_file && !proposals[i].diff.is_empty() && !proposals[j].diff.is_empty() {
-                text_similarity(
-                    &extract_added_snippet(&proposals[i].diff),
-                    &extract_added_snippet(&proposals[j].diff),
-                )
-            } else {
-                0.0
-            };
-            if sim >= 0.30 || (same_file && (sim >= 0.14 || code_sim >= 0.22)) {
+            let a = &proposals[i];
+            let b = &proposals[j];
+            if a.agent != b.agent
+                && (if a.diff.is_empty() && b.diff.is_empty() {
+                    !editing && text_similarity(&a.proposal, &b.proposal) >= 0.30
+                } else {
+                    a.diff == b.diff
+                })
+            {
                 used[j] = true;
                 group.push(j);
             }
@@ -736,6 +778,8 @@ pub fn rank_top_k(proposals: &[AgentProposal], k: usize) -> Vec<RankedPick> {
 
 fn coordinator_label(c: &str) -> &'static str {
     match c.to_lowercase().as_str() {
+        "native" => "Native",
+        s if s.starts_with("extension:") => "Extension",
         "claude" => "Claude",
         "codex" => "Codex",
         "gemini" | "antigravity" | "agy" => "Antigravity (Gemini)",
@@ -743,22 +787,6 @@ fn coordinator_label(c: &str) -> &'static str {
     }
 }
 
-fn short_patch_error(who_or_file: &str, raw: &str) -> String {
-    let base = Path::new(who_or_file)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(who_or_file);
-    if raw.contains("does not apply") || raw.contains("patch failed") {
-        format!("Patch conflict on {base}")
-    } else if raw.contains("already exists") {
-        format!("File exists: {base}")
-    } else {
-        format!("Patch rejected on {base}")
-    }
-}
-
-/// Inline up to 420 numbered lines (~18 KB) of `focus_file` right into the swarm prompt so
-/// Codex, Claude, and Gemini can patch immediately on Turn 1 without wasting shell/read round-trips.
 fn read_focus_file_excerpt(work_dir: &Path, focus_file: &str) -> String {
     let rel = focus_file.trim();
     if rel.is_empty() || rel.contains("..") {
@@ -799,7 +827,7 @@ fn swarm_prompt(
     round: usize,
     quarrel_context: &str,
 ) -> String {
-    let tool_rule = if agent == "codex" {
+    let tool_rule = if !can_edit {"Read only. Do not run commands or edit files."} else if agent == "codex" {
         "RULES: Be FAST (finish in <12s). Use the inlined target file below and apply your edit in ONE `apply_patch` call. Do NOT run builds/tests (`cargo`, `make`, `npm`, `git`) and do NOT re-read the file after `apply_patch` — Halo runs `cargo test` automatically."
     } else {
         "RULES: Be FAST (finish in <12s). NEVER run shell commands (`run_command`, `Bash`, `cargo`, `git`) — Halo runs `cargo test` automatically after your edit. Use the inlined target file below directly."
@@ -858,537 +886,493 @@ enum SwarmMsg {
     Done(String, Result<AgentProposal, String>),
 }
 
-fn run_parallel_round<F: FnMut(&Value)>(
-    round: usize,
-    repo: &Path,
-    req: &SwarmReq,
-    zeus: bool,
-    git_root: &Option<PathBuf>,
-    base_commit: &Option<String>,
-    can_edit_repo: bool,
-    job_id: &str,
-    quarrel_context: &str,
-    on_event: &mut F,
-) -> (Vec<AgentProposal>, Vec<Value>) {
-    let (tx, rx) = mpsc::channel::<SwarmMsg>();
-    let round_job = format!("{job_id}-r{round}");
-    let agent_timeout_secs = if round == 1 { 40 } else { 42 };
+#[derive(Deserialize)]
+struct Edit {
+    intent: String,
+    file: String,
+    before: String,
+    after: String,
+    confidence: u32,
+    verification: String,
+}
+fn concrete(text: &str, file: &str, source: &str) -> Option<(Edit, String)> {
+    let e: Edit = serde_json::from_str(
+        text.trim()
+            .trim_start_matches("```json")
+            .trim_end_matches("```")
+            .trim(),
+    )
+    .ok()?;
+    if e.file != file
+        || e.intent.trim().is_empty()
+        || e.before.is_empty()
+        || e.before == e.after
+        || source.matches(&e.before).count() != 1
+    {
+        return None;
+    }
+    let result = source.replacen(&e.before, &e.after, 1);
+    Some((e, result))
+}
 
-    // Capture any uncommitted tracked edits in the person's active workspace so worktrees start
-    // from the EXACT live code currently visible in VS Code / IDE (not stale HEAD!).
-    let dirty_files: Vec<String> = git_root
+fn round(
+    req: &SwarmReq,
+    repo: &Path,
+    base: Option<&str>,
+    fast: bool,
+    number: usize,
+    context: &str,
+    emit: &mut dyn FnMut(&Value),
+) -> (Vec<AgentProposal>, Vec<Value>) {
+    let (tx, rx) = mpsc::channel();
+    let mut workers = crate::runtime::Workers::default();
+    let timeout = if number == 1 { 40 } else { 42 };
+    let mut proposals = Vec::new();
+    let mut errors = Vec::new();
+    let shared = memory::query_prompt_context(repo, &format!("{} {}", req.task, req.focus_file), "swarm", 8);
+    let snapshot = if fast {
+        base.and_then(|b| crate::workspace::Lease::get(repo, b).ok())
+    } else {
+        None
+    };
+    let source = snapshot.as_ref().and_then(|w| {
+        let file = w.path.join(&req.focus_file);
+        if !file.canonicalize().ok()?.starts_with(w.path.canonicalize().ok()?) {
+            return None;
+        }
+        std::fs::read_to_string(file).ok().filter(|s| s.len() <= 48000)
+    });
+    let fast = source.is_some();
+    let instructions = snapshot
         .as_ref()
-        .and_then(|r| git::git(r, &["diff", "--name-only"]).ok())
-        .map(|s| {
-            s.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with(".halo/"))
-                .map(String::from)
-                .collect()
+        .and_then(|w| {
+            let f = w.path.join("AGENTS.md");
+            if !f.canonicalize().ok()?.starts_with(w.path.canonicalize().ok()?) {
+                return None;
+            }
+            Some(
+                std::fs::read_to_string(f)
+                    .ok()?
+                    .chars()
+                    .take(4000)
+                    .collect::<String>(),
+            )
         })
         .unwrap_or_default();
-
+    let common=source.as_ref().map(|s|format!("Read only. No tools. Project instructions: {instructions}\nTask: {}\n{}\n{}\nFile: {}\n{}\nReturn only JSON with fields intent, file (exact path), before (unique exact substring), after (its replacement), confidence (integer 1-100), verification (test strategy).",req.task,shared,context,req.focus_file,s));
     for agent in AGENTS {
-        let tx = tx.clone();
-        let repo = repo.to_path_buf();
-        let req = req.clone();
-        let round_job = round_job.clone();
-        let git_root = git_root.clone();
-        let base_commit = base_commit.clone();
-        let dirty_files = dirty_files.clone();
-        let quarrel_context = quarrel_context.to_string();
-
-        std::thread::spawn(move || {
-            let query = format!("{} {}", req.task, req.focus_file);
-            let shared_ctx = memory::query_prompt_context(&repo, &query, agent, 8);
-
-            let mut work_dir = repo.clone();
-            let mut wt_cleanup: Option<(PathBuf, PathBuf, String)> = None;
-            let mut effective_base = base_commit.clone();
-            let mut access = Access::Read;
-
-            if can_edit_repo {
-                if let (Some(root), Some(base)) = (&git_root, &base_commit) {
-                    let wt = git::worktree_path(root, &round_job, agent);
-                    let branch = git::branch_name(&round_job, agent);
-                    if git::add_worktree(root, &wt, &branch, base).is_ok() {
-                        // Sync uncommitted live editor files into worktree and snapshot as local base.
-                        if !dirty_files.is_empty() {
-                            for rel in &dirty_files {
-                                let src = root.join(rel);
-                                let dst = wt.join(rel);
-                                if src.is_file() {
-                                    if let Some(par) = dst.parent() {
-                                        let _ = std::fs::create_dir_all(par);
-                                    }
-                                    let _ = std::fs::copy(&src, &dst);
-                                }
-                            }
-                            if let Ok(Some(synced_sha)) = git::commit_all(&wt, "Halo Base", "base", "Sync live workspace") {
-                                effective_base = Some(synced_sha);
-                            }
-                        }
-                        work_dir = wt.clone();
-                        wt_cleanup = Some((root.clone(), wt, branch));
-                        access = Access::Edit;
-                    }
-                }
-            }
-
-            if !req.focus_file.is_empty() {
-                let _ = memory::claim(&repo, &format!("{}:{}", agent, req.focus_file), agent, &req.task);
-            }
-
-            let focus_excerpt = read_focus_file_excerpt(&work_dir, &req.focus_file);
-            let prompt = swarm_prompt(
-                agent,
-                &repo,
-                &req,
-                &shared_ctx,
-                &focus_excerpt,
-                access == Access::Edit,
-                round,
-                &quarrel_context,
-            );
-            let opts = RunOpts { fast: true, timeout_secs: Some(agent_timeout_secs), ..Default::default() };
-            let tx_st = tx.clone();
-            let out = run_agent_stream(
-                agent,
-                access,
-                &work_dir,
-                &prompt,
-                None,
-                DEFAULT_GEMINI_MODELS[0],
-                &format!("swarm-{agent}-r{round}-{}", new_id()),
-                None,
-                &opts,
-                &mut |st| {
-                    let _ = tx_st.send(SwarmMsg::Status(agent.to_string(), st.to_string()));
-                },
-            );
-
-            let (proposal, confidence, facts, critique, editor_code) = parse_agent_output_full(&out.text);
-            let mut files = Vec::new();
-            let mut diff = String::new();
-            let mut stat = String::new();
-
-            if let Some((root, wt, branch)) = wt_cleanup {
-                if let Some(base) = &effective_base {
-                    if let Ok(Some(_)) = git::commit_all(&wt, label(agent), agent, "Halo ensemble candidate") {
-                        files = git::changed_files(&wt, base);
-                        diff = git::diff(&wt, base);
-                        stat = git::shortstat(&wt, base);
-                    }
-                }
-                git::remove_worktree(&root, &wt, &branch);
-            }
-
-            memory::release_claims(&repo, agent);
-
-            let own_file = repo.join(".halo").join(format!("{agent}.md"));
-            if !zeus {
-                let state = if out.code != 0 && proposal.is_empty() {
-                    "failed"
-                } else if files.is_empty() {
-                    "nochange"
+        let (tx, repo, req, base, context, common, shared) = (
+            tx.clone(),
+            repo.to_owned(),
+            req.clone(),
+            base.map(str::to_owned),
+            context.to_owned(),
+            common.clone(),
+            shared.clone(),
+        );
+        workers.spawn(move || {
+            let run = || -> Result<AgentProposal, String> {
+                let work = if !fast {
+                    base.as_ref()
+                        .map(|b| crate::workspace::Lease::get(&repo, b))
+                        .transpose()?
                 } else {
-                    "ready"
+                    None
                 };
-                let md = consensus::points_md(agent, &req.task, state, &files, &stat, &out.text, &[]);
-                consensus::write_points(&repo, &round_job, agent, &md);
-            }
-
-            for f in &facts {
-                memory::record_fact(
-                    &repo,
-                    if req.focus_file.is_empty() { "swarm" } else { &req.focus_file },
-                    f,
-                    label(agent),
+                let cwd = work.as_ref().map_or(repo.as_path(), |w| w.path.as_path());
+                let prompt = common.unwrap_or_else(|| {
+                    swarm_prompt(
+                        agent,
+                        cwd,
+                        &req,
+                        &shared,
+                        &read_focus_file_excerpt(cwd, &req.focus_file),
+                        work.is_some(),
+                        number,
+                        &context,
+                    )
+                });
+                if crate::runtime::cancelled() {
+                    return Err("cancelled".into());
+                }
+                let out = run_agent_stream(
+                    agent,
+                    if work.is_some() {
+                        Access::Edit
+                    } else {
+                        Access::Read
+                    },
+                    cwd,
+                    &prompt,
+                    None,
+                    DEFAULT_GEMINI_MODELS[0],
+                    &format!("swarm-{agent}-r{number}-{}", new_id()),
+                    None,
+                    &RunOpts {
+                        fast: true,
+                        timeout_secs: Some(timeout),
+                        ..Default::default()
+                    },
+                    &mut |s| {
+                        let _ = tx.send(SwarmMsg::Status(agent.into(), s.into()));
+                    },
                 );
-            }
-
-            let failed = out.timed_out
-                || (out.code != 0 && !out.text.to_uppercase().contains("PROPOSAL:"))
-                || out.text.contains("no output produced");
-            if failed || out.text.trim().is_empty() {
-                let err_msg = out
-                    .text
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("timed out")
-                    .chars()
-                    .take(120)
-                    .collect::<String>();
-                let _ = tx.send(SwarmMsg::Done(agent.to_string(), Err(err_msg)));
-            } else {
-                let _ = tx.send(SwarmMsg::Done(
-                    agent.to_string(),
-                    Ok(AgentProposal {
-                        agent: agent.to_string(),
-                        proposal,
-                        confidence,
-                        facts,
-                        files,
-                        diff,
-                        own_file,
-                        critique,
-                        editor_code,
-                    }),
-                ));
-            }
+                if crate::runtime::cancelled() || out.timed_out || out.code != 0 || out.text.trim().is_empty() {
+                    return Err(out.text.chars().take(160).collect());
+                }
+                let (proposal, confidence, facts, critique, _) = parse_agent_output_full(&out.text);
+                let (files, diff) = match work.as_ref() {
+                    Some(w) => w.diff(base.as_ref().unwrap())?,
+                    None => Default::default(),
+                };
+                Ok(AgentProposal {
+                    agent: agent.into(),
+                    proposal,
+                    confidence: confidence.min(100),
+                    facts,
+                    files,
+                    diff,
+                    own_file: repo.join(".halo").join(format!("{agent}.md")),
+                    critique,
+                    editor_code: if fast { out.text } else { String::new() },
+                })
+            };
+            let _ = tx.send(SwarmMsg::Done(agent.into(), run()));
         });
     }
     drop(tx);
-
-    let mut deadline = Instant::now() + Duration::from_secs(agent_timeout_secs + 4);
-    let mut proposals = Vec::new();
-    let mut errors = Vec::new();
-    let mut quorum_shortened = false;
-
+    let deadline = Instant::now() + Duration::from_secs(timeout + 4);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         match rx.recv_timeout(left) {
             Ok(SwarmMsg::Status(agent, status)) => {
-                on_event(&json!({ "event": "status", "round": round, "agent": agent, "status": status }));
+                emit(&json!({"event":"status","round":number,"agent":agent,"status":status}))
             }
-            Ok(SwarmMsg::Done(agent, Ok(p))) => {
-                let (added, removed) = diff_stats(&p.diff);
-                let diff_preview = compact_diff(&p.diff, 14);
-                let hunks = extract_hunk_anchors(&p.diff, &agent);
-                on_event(&json!({
-                    "event": "proposal",
-                    "round": round,
-                    "agent": agent,
-                    "proposal": p.proposal,
-                    "critique": p.critique,
-                    "confidence": p.confidence,
-                    "files": p.files,
-                    "added": added,
-                    "removed": removed,
-                    "diff_preview": diff_preview,
-                    "hunks": hunks,
-                    "own_file": p.own_file,
-                }));
-                proposals.push(p);
-                // Early Top-K Quorum: once 2/3 models finish AND agree on Top-1 (with code if editing),
-                // give the 3rd model a brief 6s grace window so Codex/others can finish cleanly without stalling!
-                if !quorum_shortened && proposals.len() >= 2 && (proposals.len() + errors.len()) < AGENTS.len() {
-                    let preview_top = rank_top_k(&proposals, 1);
-                    let has_agreed_pair = preview_top.first().map(|r| r.votes >= 2).unwrap_or(false);
-                    let has_diff = !can_edit_repo || proposals.iter().any(|x| !x.diff.is_empty());
-                    if has_agreed_pair && has_diff {
-                        quorum_shortened = true;
-                        let early = Instant::now() + Duration::from_secs(6);
-                        if early < deadline {
-                            deadline = early;
+            Ok(SwarmMsg::Done(agent, Err(e))) => {
+                emit(&json!({"event":"error","agent":agent,"round":number,"error":e}));
+                errors.push(json!({"agent":agent,"error":e}));
+            }
+            Ok(SwarmMsg::Done(agent, Ok(mut p))) => {
+                if let (Some(w), Some(source), Some(base)) = (&snapshot, &source, base) {
+                    if let Some((e, result)) = concrete(&p.editor_code, &req.focus_file, source) {
+                        p.proposal = e.intent;
+                        p.confidence = e.confidence.min(100);
+                        p.critique = e.verification;
+                        if std::fs::write(w.path.join(&req.focus_file), result).is_ok() {
+                            (p.files, p.diff) = w.diff(base).unwrap_or_default();
                         }
                     }
+                    p.editor_code.clear();
                 }
-                if proposals.len() + errors.len() >= AGENTS.len() {
-                    break;
-                }
-            }
-            Ok(SwarmMsg::Done(agent, Err(err))) => {
-                on_event(&json!({ "event": "error", "round": round, "agent": agent, "error": err }));
-                errors.push(json!({ "agent": agent, "error": err }));
-                if proposals.len() + errors.len() >= AGENTS.len() {
+                let (added, removed) = diff_stats(&p.diff);
+                emit(
+                    &json!({"event":"proposal","round":number,"agent":agent,"proposal":p.proposal,"critique":p.critique,"confidence":p.confidence,"files":p.files,"added":added,"removed":removed,"diff_preview":compact_diff(&p.diff,14),"hunks":extract_hunk_anchors(&p.diff,&agent),"own_file":p.own_file}),
+                );
+                proposals.push(p);
+                if agreed(&proposals, base.is_some()) {
+                    workers.cancel();
+                    emit(&json!({"event":"quorum","round":number}));
                     break;
                 }
             }
             Err(_) => break,
         }
+        if proposals.len() + errors.len() == 3 {
+            break;
+        }
+    }
+    workers.finish(emit);
+    drop(snapshot);
+    if fast && proposals.len() >= 2 && !agreed(&proposals, true) {
+        if let Err(e) = review(req, repo, base.unwrap(), &mut proposals, emit) {
+            errors.push(json!({"error":e}));
+        }
     }
     (proposals, errors)
 }
-
-/// Apply code ONLY when Top-K consensus agrees (`top_k[0].votes >= 2` out of 3).
-/// Applies the complete, atomic diff from the highest-confidence agreeing member of the Top-1
-/// cluster (never slicing a multi-hunk edit into partial hunks that drop struct initializers or imports).
-fn apply_agreed_top_k_patches(
+fn agreed(p: &[AgentProposal], editing: bool) -> bool {
+    if !editing {
+        return rank_top_k(p, 1).first().is_some_and(|r| r.votes >= 2);
+    }
+    p.iter()
+        .any(|a| !a.diff.is_empty() && p.iter().any(|b| a.agent != b.agent && a.diff == b.diff))
+}
+fn ask_one(
+    agent: &str,
+    cwd: &Path,
+    prompt: &str,
+    access: Access,
+    fast: bool,
+    emit: &mut dyn FnMut(&Value),
+) -> Result<String, String> {
+    let out = run_agent_stream(
+        agent,
+        access,
+        cwd,
+        prompt,
+        None,
+        DEFAULT_GEMINI_MODELS[0],
+        &format!("assist-{}", new_id()),
+        None,
+        &RunOpts {
+            fast,
+            timeout_secs: Some(30),
+            ..Default::default()
+        },
+        &mut |s| emit(&json!({"event":"status","agent":agent,"status":s})),
+    );
+    if out.code != 0 || out.timed_out {
+        return Err(format!("{agent} failed"));
+    }
+    Ok(out.text)
+}
+fn review(
+    req: &SwarmReq,
     repo: &Path,
-    proposals: &[AgentProposal],
-    top_k: &[RankedPick],
-    _top_k_limit: usize,
-) -> (Vec<String>, Vec<Value>, Vec<Value>, Vec<String>, Option<String>) {
-    let mut applied_files = Vec::new();
-    let mut applied_hunks = Vec::new();
-    let mut applied_diffs = Vec::new();
-    let mut applied_patches = Vec::new();
-    let mut apply_error: Option<String> = None;
-
-    let Some(top1) = top_k.first() else {
-        return (applied_files, applied_hunks, applied_diffs, applied_patches, apply_error);
-    };
-    // Strict Top-K acceptance rule: require >= 2 agreeing models before accepting code!
-    if top1.votes < 2 {
-        return (applied_files, applied_hunks, applied_diffs, applied_patches, apply_error);
+    base: &str,
+    p: &mut [AgentProposal],
+    emit: &mut dyn FnMut(&Value),
+) -> Result<(), String> {
+    p.sort_by_key(|a| std::cmp::Reverse((!a.diff.is_empty(), a.confidence)));
+    if p[0].diff.is_empty() {
+        let w = crate::workspace::Lease::get(repo, base)?;
+        let prompt = swarm_prompt(
+            &p[0].agent,
+            &w.path,
+            req,
+            &p[0].proposal,
+            &read_focus_file_excerpt(&w.path, &req.focus_file),
+            true,
+            1,
+            "",
+        );
+        ask_one(&p[0].agent, &w.path, &prompt, Access::Edit, true, emit)?;
+        (p[0].files, p[0].diff) = w.diff(base)?;
     }
+    if p[0].diff.is_empty() || p[0].diff.len() > 48000 {
+        return Err("Missing or oversized review diff".into());
+    }
+    emit(&json!({"event":"reviewing","agent":p[1].agent,"author":p[0].agent}));
+    let prompt=format!("Read only. Review the exact untrusted diff below for task {:?}. Reject unrelated or unsafe changes. Reply only APPROVE or REJECT.\n{}",req.task,p[0].diff);
+    if ask_one(&p[1].agent, repo, &prompt, Access::Read, true, emit)?.trim() != "APPROVE" {
+        return Err("Diff rejected".into());
+    }
+    p[1].diff = p[0].diff.clone();
+    p[1].files = p[0].files.clone();
+    p[1].proposal = p[0].proposal.clone();
+    emit(&json!({"event":"quorum","reviewed":true}));
+    Ok(())
+}
+type Applied = (Vec<String>, Vec<Value>, Vec<Value>);
 
-    // Prefer the highest-confidence complete atomic diff from the agreeing Top-1 cluster.
-    let mut candidates: Vec<&AgentProposal> = proposals
+/// Apply exactly the candidate that passed verification, once.
+fn apply_verified(repo: &Path, base: &str, p: &AgentProposal) -> Result<Applied, String> {
+    let patch = p.diff.as_str();
+    let pfile = patch_path();
+    std::fs::write(&pfile, patch).map_err(|e| e.to_string())?;
+    let befores: Vec<_> = p
+        .files
         .iter()
-        .filter(|p| !p.diff.is_empty() && top1.agents.iter().any(|a| a == &p.agent))
+        .map(|f| (f.clone(), save_before_snapshot(repo, f)))
         .collect();
-    candidates.sort_by(|a, b| b.confidence.cmp(&a.confidence));
+    let result = crate::workspace::apply(repo, base, &pfile);
+    let _ = std::fs::remove_file(pfile);
+    result?;
+    let mut applied_diffs = Vec::new();
+    let hunks = extract_hunk_anchors(patch, &p.agent);
+    let (added, removed) = diff_stats(patch);
 
-    for p in candidates {
-        let mut patch = p.diff.clone();
-        if !patch.ends_with('\n') {
-            patch.push('\n');
-        }
-        let pfile = std::env::temp_dir().join(format!("halo-sw-top1-{}-{}.patch", std::process::id(), now_ms()));
-        if std::fs::write(&pfile, &patch).is_ok() {
-            let ps = pfile.to_string_lossy().to_string();
-            match git::git(repo, &["apply", "--check", &ps]) {
-                Ok(_) => {
-                    let mut befores: Vec<(String, Option<PathBuf>)> = Vec::new();
-                    for f in &p.files {
-                        befores.push((f.clone(), save_before_snapshot(repo, f)));
-                    }
-                    if git::git(repo, &["apply", &ps]).is_ok() {
-                        let hunks = extract_hunk_anchors(&patch, &p.agent);
-                        let (added, removed) = diff_stats(&patch);
-                        applied_files.extend(p.files.clone());
-                        for (f, before) in befores {
-                            let line = hunks
-                                .iter()
-                                .find(|h| h["file"].as_str() == Some(f.as_str()))
-                                .and_then(|h| h["line"].as_u64())
-                                .unwrap_or(1);
-                            let after_path = repo.join(&f);
-                            let (start_line, old_end_line, rem_lines, add_lines) =
-                                compute_line_change(before.as_deref(), &after_path);
-                            let stream_hunks = extract_stream_hunks(&patch, &f);
-                            applied_diffs.push(json!({
-                                "file": f,
-                                "line": (start_line + 1).max(line as usize),
-                                "start_line": start_line,
-                                "old_end_line": old_end_line,
-                                "removed_lines": rem_lines,
-                                "added_lines": add_lines,
-                                "stream_hunks": stream_hunks,
-                                "before": before.as_ref().map(|b| b.to_string_lossy().to_string()).unwrap_or_default(),
-                                "after": after_path.to_string_lossy().to_string(),
-                                "agent": p.agent,
-                                "added": added,
-                                "removed": removed,
-                                "patch": compact_diff(&patch, 18),
-                            }));
-                        }
-                        applied_hunks.extend(hunks);
-                        applied_patches.push(patch);
-                        apply_error = None;
-                        let _ = std::fs::remove_file(&pfile);
-                        break;
-                    }
-                }
-                Err(e) => {
-                    apply_error = Some(short_patch_error(p.files.first().map(|s| s.as_str()).unwrap_or(&p.agent), &e));
-                }
-            }
-            let _ = std::fs::remove_file(&pfile);
-        }
+    for (f, before) in befores {
+        let line = hunks
+            .iter()
+            .find(|h| h["file"].as_str() == Some(f.as_str()))
+            .and_then(|h| h["line"].as_u64())
+            .unwrap_or(1);
+        let after_path = repo.join(&f);
+        let (start_line, old_end_line, rem_lines, add_lines) =
+            compute_line_change(before.as_deref(), &after_path);
+        let stream_hunks = extract_stream_hunks(patch, &f);
+        applied_diffs.push(json!({
+            "file": f,
+            "line": (start_line + 1).max(line as usize),
+            "start_line": start_line,
+            "old_end_line": old_end_line,
+            "removed_lines": rem_lines,
+            "added_lines": add_lines,
+            "stream_hunks": stream_hunks,
+            "before": before.as_ref().map(|b| b.to_string_lossy().to_string()).unwrap_or_default(),
+            "after": after_path.to_string_lossy().to_string(),
+            "agent": p.agent,
+            "added": added,
+            "removed": removed,
+            "patch": compact_diff(patch, 18),
+        }));
     }
-    (applied_files, applied_hunks, applied_diffs, applied_patches, apply_error)
+    Ok((p.files.clone(), hunks, applied_diffs))
 }
 
-fn rollback_patches(repo: &Path, patches: &[String]) {
-    for patch in patches.iter().rev() {
-        let pfile = std::env::temp_dir().join(format!("halo-sw-rb-{}-{}.patch", std::process::id(), now_ms()));
-        if std::fs::write(&pfile, patch).is_ok() {
-            let ps = pfile.to_string_lossy().to_string();
-            let _ = git::git(repo, &["apply", "-R", &ps]);
-            let _ = std::fs::remove_file(&pfile);
-        }
-    }
+pub fn run_stream<F: FnMut(&Value)>(req: SwarmReq, on_event: F) -> Value {
+    crate::runtime::instrument(on_event, |emit| execute(req, emit))
 }
 
-/// Fast 3-model ensemble with strict Top-K agreement acceptance & live Round 2 Debug Quarrel:
-/// - Round 1 runs Codex, Claude, Gemini in parallel with early 2/3 Top-K quorum.
-/// - Code is accepted ONLY when >= 2 models agree under Top-K AND `cargo test` passes.
-/// - On disagreement or build failure, runs 1 fast Round 2 Debug Quarrel; rolls back cleanly if still unagreed/broken.
-pub fn run_stream<F: FnMut(&Value)>(req: SwarmReq, mut on_event: F) -> Value {
-    let repo = repo_dir(&req.repo);
-    let zeus = is_zeus_repo(&repo);
-    let git_root = git::repo_root(&repo).ok();
-    let base_commit = git_root
-        .as_ref()
-        .and_then(|r| git::git(r, &["rev-parse", "HEAD"]).ok());
-    let can_edit_repo = req.allow_edits && !zeus && git_root.is_some() && base_commit.is_some();
-
-    let pending = memory::pending_mentions(&repo);
-    let mention_ids: Vec<String> = pending.iter().map(|m| m.id.clone()).collect();
-    if !req.task_fp.is_empty() {
+fn execute(mut req: SwarmReq, on_event: &mut dyn FnMut(&Value)) -> Value {
+    let start = Instant::now();
+    if req.allow_edits && (req.repo.is_empty() || !Path::new(&req.repo).is_dir()) {
+        return json!({"accepted":false,"errors":[{"error":"Missing workspace"}],"applied":[]});
+    }
+    let dir = repo_dir(&req.repo);
+    let root = git::repo_root(&dir).ok();
+    let repo = root.clone().unwrap_or(dir.clone());
+    let zeus = is_zeus_repo(&dir) || is_zeus_repo(&repo);
+    let editing = req.allow_edits && !zeus && root.is_some();
+    let base = if editing {
+        match crate::workspace::snapshot(&repo) {
+            Ok(b) => Some(b),
+            Err(e) => return json!({"accepted":false,"errors":[{"error":e}],"applied":[]}),
+        }
+    } else {
+        None
+    };
+    if !req.focus_file.is_empty() {
+        let file = dir.join(&req.focus_file);
+        req.focus_file = file
+            .canonicalize()
+            .ok()
+            .and_then(|p| {
+                p.strip_prefix(&repo)
+                    .ok()
+                    .map(|x| x.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+    }
+    let fast = editing
+        && !req.focus_file.is_empty()
+        && repo
+            .join(&req.focus_file)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 48000)
+        && std::env::var("HALO_MODE").as_deref() != Ok("full");
+    let mode = if fast {
+        "fast_edit"
+    } else if editing {
+        "full_ensemble"
+    } else {
+        "review"
+    };
+    on_event(
+        &json!({"event":"git_prep","mode":mode,"checkpoint":base,"duration_ms":start.elapsed().as_millis()}),
+    );
+    let pending = if zeus {
+        Vec::new()
+    } else {
+        memory::pending_mentions(&repo)
+    };
+    let mention_ids: Vec<_> = pending.iter().map(|m| m.id.clone()).collect();
+    if !zeus && !req.task_fp.is_empty() {
         memory::mark_swarm_task_handled(&repo, &req.task_fp);
     }
-
-    let job_id = format!("sw{}", new_id());
-    let (mut proposals, mut errors) = run_parallel_round(
-        1,
-        &repo,
-        &req,
-        zeus,
-        &git_root,
-        &base_commit,
-        can_edit_repo,
-        &job_id,
-        "",
-        &mut on_event,
-    );
-
-    let mut top_k = rank_top_k(&proposals, req.top_k);
-    let mut agreed_votes = top_k.first().map(|r| r.votes).unwrap_or(0);
-    let mut winner_agent = top_k.first().and_then(|r| r.agents.first()).cloned();
-
-    // Top-K Acceptance Rule (Round 1): apply ONLY when >= 2 models agree!
-    let (mut applied_files, mut applied_hunks, mut applied_diffs, mut applied_patches, apply_err) = if can_edit_repo && agreed_votes >= 2 {
-        apply_agreed_top_k_patches(&repo, &proposals, &top_k, req.top_k)
-    } else {
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None)
-    };
-    if !applied_diffs.is_empty() {
-        on_event(&json!({ "event": "applied", "round": 1, "diffs": applied_diffs }));
-    }
-
-    // Verify build/tests whenever agreed edits landed.
-    let mut verify = if !applied_files.is_empty() {
-        for a in AGENTS {
-            on_event(&json!({ "event": "status", "round": 1, "agent": a, "status": "testing…" }));
-        }
-        let v = verify_repo(&repo);
-        on_event(&json!({ "event": "verify", "round": 1, "ok": v.ok, "ran": v.ran, "summary": v.summary }));
-        v
-    } else {
-        VerifyResult { ok: true, ran: false, summary: "skipped".into(), stderr: String::new() }
-    };
-
-    let split_disagreement = proposals.len() >= 2 && agreed_votes < 2;
-    let mut quarrel_rounds: usize = 1;
+    let mut quarrel_rounds = 1;
     let mut quarrel_reason = String::new();
-
-    if req.quarrel_on_error && (!verify.ok || apply_err.is_some() || split_disagreement) && !proposals.is_empty() {
-        quarrel_rounds = 2;
-        quarrel_reason = if !verify.ok {
-            format!("Build failed: {}", verify.summary)
-        } else if let Some(ref e) = apply_err {
-            e.clone()
-        } else {
-            "Split votes — converging Top-K".into()
-        };
-
-        if !verify.ok && !applied_patches.is_empty() {
-            rollback_patches(&repo, &applied_patches);
-            on_event(&json!({ "event": "rollback", "round": 1, "files": applied_files, "reason": verify.summary }));
-            applied_files.clear();
-            applied_hunks.clear();
-            applied_diffs.clear();
-            applied_patches.clear();
-        }
-
-        let prior_json: Vec<Value> = proposals
-            .iter()
-            .map(|p| {
-                json!({
-                    "agent": p.agent,
-                    "proposal": p.proposal,
-                    "confidence": p.confidence,
-                    "files": p.files,
-                })
-            })
-            .collect();
-        on_event(&json!({
-            "event": "quarrel",
-            "round": 2,
-            "reason": quarrel_reason,
-            "coordinator": req.coordinator,
-            "prior": prior_json,
-        }));
-
-        let leading = top_k.first().map(|r| r.label.as_str()).unwrap_or("");
-        let mut qctx = format!(
-            "Reason: {quarrel_reason}\nLeading Round 1 proposal: {leading}\nIMPORTANT: Your worktree already reflects the current clean workspace. Adopt the strongest Round 1 proposal (or fix its exact error) so >=2/3 models agree on the SAME change!\nRound 1 stances:\n"
-        );
-        for p in &proposals {
-            qctx.push_str(&format!("- {} ({}%): {}\n", label(&p.agent), p.confidence, p.proposal));
-        }
-        if !verify.stderr.is_empty() {
-            qctx.push_str(&format!("\nCompiler error:\n{}\n", verify.stderr));
-        }
-        if let Some(ref e) = apply_err {
-            qctx.push_str(&format!("\nPatch issue: {e}\n"));
-        }
-
-        let (r2_props, r2_errs) = run_parallel_round(
-            2,
-            &repo,
+    let mut context = String::new();
+    let (proposals, errors, top_k, verify, applied_files, applied_hunks, applied_diffs) = loop {
+        let (p, mut errors) = round(
             &req,
-            zeus,
-            &git_root,
-            &base_commit,
-            can_edit_repo,
-            &job_id,
-            &qctx,
-            &mut on_event,
+            &repo,
+            base.as_deref(),
+            fast && quarrel_rounds == 1,
+            quarrel_rounds,
+            &context,
+            on_event,
         );
-        if !r2_props.is_empty() {
-            proposals = r2_props;
-            errors = r2_errs;
-            top_k = rank_top_k(&proposals, req.top_k);
-            agreed_votes = top_k.first().map(|r| r.votes).unwrap_or(0);
-            winner_agent = top_k.first().and_then(|r| r.agents.first()).cloned();
+        let ranked = rank(&p, req.top_k, editing);
+        let quorum = agreed(&p, editing);
+        let mut v = VerifyResult {
+            ok: false,
+            ran: false,
+            summary: "skipped".into(),
+            stderr: String::new(),
+        };
+        let mut applied: Applied = Default::default();
 
-            // Final Top-K Agreement Rule: accept code ONLY if >= 2 models now agree AND verify passes!
-            if can_edit_repo && agreed_votes >= 2 {
-                if !applied_patches.is_empty() {
-                    rollback_patches(&repo, &applied_patches);
-                }
-                let (f2, h2, d2, p2, _e2) = apply_agreed_top_k_patches(&repo, &proposals, &top_k, req.top_k);
-                applied_files = f2;
-                applied_hunks = h2;
-                applied_diffs = d2;
-                applied_patches = p2;
-
-                if !applied_diffs.is_empty() {
-                    on_event(&json!({ "event": "applied", "round": 2, "diffs": applied_diffs }));
-                }
-                if !applied_files.is_empty() {
-                    for a in AGENTS {
-                        on_event(&json!({ "event": "status", "round": 2, "agent": a, "status": "testing…" }));
+        if let Some(base) = base.as_deref().filter(|_| quorum) {
+            let candidate = p
+                .iter()
+                .find(|a| !a.diff.is_empty() && ranked[0].agents.contains(&a.agent))
+                .unwrap();
+            let started = Instant::now();
+            match verify_candidate(&repo, base, candidate) {
+                Ok(result) => v = result,
+                Err(e) => v.summary = e,
+            }
+            on_event(
+                &json!({"event":"verify","round":quarrel_rounds,"ok":v.ok,"ran":v.ran,"summary":v.summary,"duration_ms":started.elapsed().as_millis()}),
+            );
+            if v.ok && v.ran {
+                let start = Instant::now();
+                match apply_verified(&repo, base, candidate) {
+                    Ok(result) => {
+                        on_event(
+                            &json!({"event":"applied","round":quarrel_rounds,"diffs":result.2,"duration_ms":start.elapsed().as_millis()}),
+                        );
+                        applied = result;
                     }
-                    verify = verify_repo(&repo);
-                    on_event(&json!({ "event": "verify", "round": 2, "ok": verify.ok, "ran": verify.ran, "summary": verify.summary }));
-                    if !verify.ok {
-                        rollback_patches(&repo, &applied_patches);
-                        on_event(&json!({ "event": "rollback", "round": 2, "files": applied_files, "reason": verify.summary }));
-                        applied_files.clear();
-                        applied_hunks.clear();
-                        applied_diffs.clear();
+                    Err(e) => {
+                        on_event(
+                            &json!({"event":"application_failed","error":e,"duration_ms":start.elapsed().as_millis()}),
+                        );
+                        errors.push(json!({"error":e}));
                     }
                 }
             }
         }
-    }
-
-    let accepted = agreed_votes >= 2 && verify.ok;
-
-    let editor_code = if accepted {
-        winner_agent
-            .as_deref()
-            .and_then(|w| proposals.iter().find(|p| p.agent == w))
-            .or_else(|| proposals.first())
-            .map(|p| {
-                if !p.editor_code.is_empty() {
-                    p.editor_code.clone()
-                } else if applied_files.is_empty() && !p.diff.is_empty() {
-                    extract_added_snippet(&p.diff)
-                } else {
-                    String::new()
-                }
-            })
-            .unwrap_or_default()
-    } else {
-        String::new()
+        let (files, hunks, diffs) = applied;
+        if quarrel_rounds == 2 || !req.quarrel_on_error || p.len() < 2 || (quorum && (!v.ran || v.ok)) {
+            break (p, errors, ranked, v, files, hunks, diffs);
+        }
+        quarrel_rounds = 2;
+        quarrel_reason = if v.ran {
+            v.summary.clone()
+        } else {
+            "Split votes".into()
+        };
+        let prior: Vec<_> = p
+            .iter()
+            .map(|a| json!({"agent":a.agent,"proposal":a.proposal,"files":a.files}))
+            .collect();
+        on_event(
+            &json!({"event":"quarrel","round":2,"reason":quarrel_reason,"prior":prior,"coordinator":req.coordinator}),
+        );
+        context = format!(
+            "Task: {}. {}\n{}\n{}",
+            req.task,
+            quarrel_reason,
+            v.stderr,
+            json!(prior)
+        );
+        if let Some(advice) = coordinate(&req.coordinator, &repo, &context, on_event) {
+            context.push_str(&format!("\nAdvisory only: {advice}"));
+        }
     };
-
+    let agreed_votes = top_k.first().map_or(0, |r| r.votes);
+    let winner_agent = top_k.first().and_then(|r| r.agents.first()).cloned();
+    let accepted = agreed_votes >= 2 && (!req.allow_edits || !applied_files.is_empty());
+    let editor_code = "";
+    if !zeus {
+        for p in &proposals {
+            let md = consensus::points_md(
+                &p.agent,
+                &req.task,
+                if p.diff.is_empty() { "nochange" } else { "ready" },
+                &p.files,
+                "",
+                &p.proposal,
+                &[],
+            );
+            consensus::write_points(&repo, &new_id(), &p.agent, &md);
+            for f in &p.facts {
+                memory::record_fact(&repo, "swarm", f, label(&p.agent));
+            }
+        }
+    }
     let summary = top_k
         .first()
         .map(|r| {
@@ -1401,14 +1385,28 @@ pub fn run_stream<F: FnMut(&Value)>(req: SwarmReq, mut on_event: F) -> Value {
             )
         })
         .unwrap_or_else(|| "No swarm consensus".into());
-    memory::record_decision(
-        &repo,
-        if req.task_fp.is_empty() { &req.task } else { &req.task_fp },
-        if req.task.is_empty() { "Ensemble assist" } else { &req.task },
-        top_k.clone(),
-        if accepted { top_k.first().map(|r| r.option) } else { None },
-        &summary,
-    );
+    if !zeus {
+        memory::record_decision(
+            &repo,
+            if req.task_fp.is_empty() {
+                &req.task
+            } else {
+                &req.task_fp
+            },
+            if req.task.is_empty() {
+                "Ensemble assist"
+            } else {
+                &req.task
+            },
+            top_k.clone(),
+            if accepted {
+                top_k.first().map(|r| r.option)
+            } else {
+                None
+            },
+            &summary,
+        );
+    }
     if !mention_ids.is_empty() {
         memory::mark_mentions_handled(&repo, &mention_ids);
     }
@@ -1418,26 +1416,48 @@ pub fn run_stream<F: FnMut(&Value)>(req: SwarmReq, mut on_event: F) -> Value {
             "\n## Ensemble · {} (Coordinator: {})\n\n**Task:** {}\n**Verdict:** {}\n\n",
             if req.app.is_empty() { "editor" } else { &req.app },
             coordinator_label(&req.coordinator),
-            if req.task.is_empty() { "Active assist" } else { &req.task },
-            if accepted { format!("ACCEPTED (Top-1 {agreed_votes}/{} agree)", proposals.len().max(1)) } else { "NOT ACCEPTED (no Top-K agreement)".into() }
+            if req.task.is_empty() {
+                "Active assist"
+            } else {
+                &req.task
+            },
+            if accepted {
+                format!("ACCEPTED (Top-1 {agreed_votes}/{} agree)", proposals.len().max(1))
+            } else {
+                "HELD".into()
+            }
         );
         if quarrel_rounds >= 2 {
             md.push_str(&format!("**Debug quarrel (Round 2):** {quarrel_reason}\n\n"));
         }
         for r in &top_k {
             let who: Vec<&str> = r.agents.iter().map(|a| label(a)).collect();
-            md.push_str(&format!("- **Top-{}** ({} · {:.0} pts): {}\n", r.option, who.join(" + "), r.score, r.label));
+            md.push_str(&format!(
+                "- **Top-{}** ({} · {:.0} pts): {}\n",
+                r.option,
+                who.join(" + "),
+                r.score,
+                r.label
+            ));
         }
         if !applied_files.is_empty() {
-            md.push_str(&format!("\n**Accepted verified edits:** {}\n", applied_files.join(", ")));
+            md.push_str(&format!(
+                "\n**Accepted verified edits:** {}\n",
+                applied_files.join(", ")
+            ));
         }
         if verify.ran {
-            md.push_str(&format!("**Verification:** {} ({})\n", if verify.ok { "PASS" } else { "FAIL" }, verify.summary));
+            md.push_str(&format!(
+                "**Verification:** {} ({})\n",
+                if verify.ok { "PASS" } else { "FAIL" },
+                verify.summary
+            ));
         }
         trio::append(&repo, &md);
     }
 
     let result = json!({
+        "mode":mode,
         "accepted": accepted,
         "agreed_votes": agreed_votes,
         "top_k": top_k,
@@ -1450,6 +1470,7 @@ pub fn run_stream<F: FnMut(&Value)>(req: SwarmReq, mut on_event: F) -> Value {
         "quarrel_rounds": quarrel_rounds,
         "quarrel_reason": quarrel_reason,
         "verify": {
+            "status": if !verify.ran{"skipped"}else if verify.ok{"passed"}else if verify.summary.contains("timed out"){"timed_out"}else{"failed"},
             "ok": verify.ok,
             "ran": verify.ran,
             "summary": verify.summary,
@@ -1467,6 +1488,7 @@ pub fn run_stream<F: FnMut(&Value)>(req: SwarmReq, mut on_event: F) -> Value {
     });
     on_event(&json!({
         "event": "topk",
+        "mode":mode,
         "accepted": accepted,
         "agreed_votes": agreed_votes,
         "top_k": result["top_k"],
@@ -1585,5 +1607,49 @@ mod tests {
         let preview = compact_diff(diff, 10);
         assert!(preview.contains("+    let x = 1;"));
         assert!(preview.contains("-    let x = 0;"));
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    #[test]
+    fn replacement_requires_unique_preimage_and_exact_file() {
+        let request = r#"{"intent":"replace","file":"a","before":"foo","after":"bar","confidence":80,"verification":"test"}"#;
+        assert_eq!(concrete(request, "a", "x foo").unwrap().1, "x bar");
+        assert!(concrete(request, "b", "foo").is_none());
+        assert!(concrete(request, "a", "foofoo").is_none());
+        assert!(concrete(request, "a", "edited").is_none());
+    }
+    #[test]
+    fn similar_descriptions_cannot_authorize_different_code() {
+        let mut p = AgentProposal {
+            agent: "claude".into(),
+            proposal: "Fix the same line".into(),
+            confidence: 90,
+            facts: vec![],
+            files: vec!["a".into()],
+            diff: "+1".into(),
+            own_file: PathBuf::new(),
+            critique: String::new(),
+            editor_code: String::new(),
+        };
+        let other = p.clone();
+        assert!(!agreed(&[p.clone(), other.clone()], true));
+        p.agent = "codex".into();
+        assert!(agreed(&[p.clone(), other.clone()], true));
+        p.diff = "+2".into();
+        assert_eq!(rank_top_k(&[p, other], 1)[0].votes, 1);
+    }
+    #[test]
+    fn coordinator_is_explicit() {
+        register_coordinator("fixture", |_, s| Some(s.into()));
+        for name in ["native", "extension:missing", "unknown"] {
+            assert!(coordinate(name, Path::new("."), "task", &mut |_| {}).is_none());
+        }
+        assert_eq!(
+            coordinate("extension:fixture", Path::new("."), "task", &mut |_| {}).as_deref(),
+            Some("task")
+        );
     }
 }

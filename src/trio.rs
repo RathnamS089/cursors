@@ -178,6 +178,11 @@ pub fn vote(a: Ask) -> Value {
 
 /// Like `vote`, invoking `on_event` immediately as each agent reports status, votes, or errors.
 pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
+    crate::runtime::instrument(&mut on_event, |emit| collect(a, emit))
+}
+
+fn collect(a: Ask, on_event: &mut dyn FnMut(&Value)) -> Value {
+    let mut workers = crate::runtime::Workers::default();
     let repo = repo_dir(&a.repo);
     let n = a.options.len();
     let (tx, rx) = mpsc::channel::<StreamMsg>();
@@ -185,8 +190,12 @@ pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
         let tx = tx.clone();
         let p = prompt(&a, agent, &repo);
         let repo = repo.clone();
-        std::thread::spawn(move || {
-            let opts = RunOpts { fast: true, timeout_secs: Some(120), ..Default::default() };
+        workers.spawn(move || {
+            let opts = RunOpts {
+                fast: true,
+                timeout_secs: Some(75),
+                ..Default::default()
+            };
             let tx_st = tx.clone();
             let out = run_agent_stream(
                 agent,
@@ -202,15 +211,22 @@ pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
                     let _ = tx_st.send(StreamMsg::Status(agent.to_string(), st.to_string()));
                 },
             );
-            let _ = tx.send(StreamMsg::Done(agent.to_string(), parse_rich(&out.text, n), out.text));
+            let _ = tx.send(StreamMsg::Done(
+                agent.to_string(),
+                if out.code == 0 && !out.timed_out {
+                    parse_rich(&out.text, n)
+                } else {
+                    None
+                },
+                out.text,
+            ));
         });
     }
     drop(tx);
-    let mut deadline = Instant::now() + Duration::from_secs(75);
+    let deadline = Instant::now() + Duration::from_secs(75);
     let mut votes = vec![];
     let mut errors = vec![];
     let mut by_opt: HashMap<usize, (Vec<String>, f64)> = HashMap::new();
-    let mut quorum_shortened = false;
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         match rx.recv_timeout(left) {
             Ok(StreamMsg::Status(agent, status)) => {
@@ -223,17 +239,14 @@ pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
                 let entry = by_opt.entry(pick).or_insert_with(|| (Vec::new(), 0.0));
                 entry.0.push(agent.clone());
                 entry.1 += conf as f64;
-                let ev = json!({ "event": "vote", "agent": agent, "pick": pick, "why": why, "confidence": conf });
+                let ev =
+                    json!({ "event": "vote", "agent": agent, "pick": pick, "why": why, "confidence": conf });
                 on_event(&ev);
                 votes.push(json!({ "agent": agent, "pick": pick, "why": why, "confidence": conf }));
-                if !quorum_shortened && votes.len() >= 2 && (votes.len() + errors.len()) < AGENTS.len() {
-                    if by_opt.values().any(|(a, _)| a.len() >= 2) {
-                        quorum_shortened = true;
-                        let early = Instant::now() + Duration::from_secs(6);
-                        if early < deadline {
-                            deadline = early;
-                        }
-                    }
+                if entry.0.len() >= 2 {
+                    workers.cancel();
+                    on_event(&json!({"event":"quorum","pick":pick}));
+                    break;
                 }
                 if votes.len() + errors.len() >= AGENTS.len() {
                     break;
@@ -252,6 +265,7 @@ pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
         }
     }
 
+    workers.finish(on_event);
     // Build Top-K ranked options (by vote count, then mean confidence).
     let mut top_k: Vec<RankedPick> = by_opt
         .into_iter()
@@ -272,11 +286,19 @@ pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
             .cmp(&x.votes)
             .then(y.score.partial_cmp(&x.score).unwrap_or(std::cmp::Ordering::Equal))
     });
-    let winner = top_k.first().map(|r| r.option);
+    let winner = top_k.first().filter(|r| r.votes >= 2).map(|r| r.option);
     if !top_k.is_empty() {
         let summary = top_k
             .first()
-            .map(|r| format!("option {} ({}/{}): {}", r.option, r.votes, votes.len().max(1), r.label))
+            .map(|r| {
+                format!(
+                    "option {} ({}/{}): {}",
+                    r.option,
+                    r.votes,
+                    votes.len().max(1),
+                    r.label
+                )
+            })
             .unwrap_or_default();
         memory::record_decision(&repo, &a.question, &a.question, top_k.clone(), winner, &summary);
     }
@@ -285,7 +307,12 @@ pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
     let round = if a.prior.is_empty() { 1 } else { 2 };
     let mut md = String::new();
     if round == 1 {
-        md.push_str(&format!("\n## {} · {}\n\n**Q:** {}\n\n", chrono_now(), if a.app.is_empty() { "editor" } else { &a.app }, a.question));
+        md.push_str(&format!(
+            "\n## {} · {}\n\n**Q:** {}\n\n",
+            chrono_now(),
+            if a.app.is_empty() { "editor" } else { &a.app },
+            a.question
+        ));
         for (i, o) in a.options.iter().enumerate() {
             md.push_str(&format!("{}. {}\n", i + 1, o));
         }
@@ -293,13 +320,22 @@ pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
     }
     md.push_str(&format!("Round {round}:\n"));
     for v in &votes {
-        md.push_str(&format!("- {} → {} ({}%): {}\n", label(v["agent"].as_str().unwrap_or("")), v["pick"], v["confidence"].as_u64().unwrap_or(75), v["why"].as_str().unwrap_or("")));
+        md.push_str(&format!(
+            "- {} → {} ({}%): {}\n",
+            label(v["agent"].as_str().unwrap_or("")),
+            v["pick"],
+            v["confidence"].as_u64().unwrap_or(75),
+            v["why"].as_str().unwrap_or("")
+        ));
     }
     for e in &errors {
-        md.push_str(&format!("- {} gave no pick\n", label(e["agent"].as_str().unwrap_or(""))));
+        md.push_str(&format!(
+            "- {} gave no pick\n",
+            label(e["agent"].as_str().unwrap_or(""))
+        ));
     }
     append(&repo, &md);
-    json!({ "votes": votes, "errors": errors, "top_k": top_k, "handoff": handoff_path(&repo) })
+    json!({ "mode":"vote","accepted":winner.is_some(),"votes": votes, "errors": errors, "top_k": top_k, "handoff": handoff_path(&repo) })
 }
 
 /// Record the final outcome (picked, skipped for the person, …).

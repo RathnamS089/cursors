@@ -206,7 +206,13 @@ pub fn now_ms() -> u128 {
 
 pub fn new_id() -> String {
     let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    format!("{}{:04x}", t.as_secs(), (t.subsec_nanos() >> 12) & 0xffff)
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "{}-{:x}-{:x}",
+        t.as_nanos(),
+        std::process::id(),
+        SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 pub struct Output {
@@ -222,13 +228,42 @@ pub fn run(cmd: Command, timeout: Duration, log: Option<&Path>) -> Output {
 }
 
 /// Like `run`, and calls `on_line` with each line of stdout as it arrives.
-pub fn run_lines(mut cmd: Command, timeout: Duration, log: Option<&Path>, on_line: &mut dyn FnMut(&str)) -> Output {
+pub fn run_lines(cmd: Command, timeout: Duration, log: Option<&Path>, on_line: &mut dyn FnMut(&str)) -> Output {
+    run_observed(cmd, timeout, log, &mut |line| {
+        if let Some(s) = line {
+            on_line(s)
+        }
+    })
+}
+pub(crate) fn run_observed(
+    mut cmd: Command,
+    timeout: Duration,
+    log: Option<&Path>,
+    event: &mut dyn FnMut(Option<&str>),
+) -> Output {
     hide_console(&mut cmd);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if crate::runtime::cancelled() {
+        return Output {
+            code: -1,
+            text: String::new(),
+            timed_out: true,
+        };
+    }
+    let mut child = match crate::runtime::spawn(&mut cmd) {
         Ok(c) => c,
-        Err(e) => return Output { code: -1, text: format!("could not start {:?}: {e}", cmd.get_program()), timed_out: false },
+        Err(e) => {
+            return Output {
+                code: -1,
+                text: format!("could not start {:?}: {e}", cmd.get_program()),
+                timed_out: false,
+            }
+        }
     };
+    event(None);
+    let on_line = &mut |l: &str| event(Some(l));
     let so = child.stdout.take().unwrap();
     let mut se = child.stderr.take().unwrap();
     let (ltx, lrx) = mpsc::channel::<String>();
@@ -264,17 +299,25 @@ pub fn run_lines(mut cmd: Command, timeout: Duration, log: Option<&Path>, on_lin
         take(&mut text, on_line);
         match child.try_wait() {
             Ok(Some(s)) => break s.code().unwrap_or(-1),
-            Ok(None) if start.elapsed() > timeout => {
-                let _ = child.kill();
+            Ok(None) if start.elapsed() > timeout || crate::runtime::cancelled() => {
+                crate::runtime::kill_tree(&mut child);
                 timed_out = true;
                 break child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
             }
-            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
             Err(_) => break -1,
         }
     };
-    let _ = a.join();
-    let _ = b.join();
+    #[cfg(unix)]
+    crate::runtime::kill_tree(&mut child);
+    // A leaked pipe descriptor in another process must never stall quorum.
+    // The reader threads own only channels and cannot write to the workspace.
+    let drain = std::time::Instant::now() + Duration::from_millis(100);
+    while (!a.is_finished() || !b.is_finished()) && std::time::Instant::now() < drain {
+        thread::sleep(Duration::from_millis(1));
+    }
+    if a.is_finished() { let _ = a.join(); }
+    if b.is_finished() { let _ = b.join(); }
     take(&mut text, on_line);
     for part in erx.try_iter() {
         text.push_str(&String::from_utf8_lossy(&part));
@@ -282,7 +325,11 @@ pub fn run_lines(mut cmd: Command, timeout: Duration, log: Option<&Path>, on_lin
     if let Some(log) = log {
         let _ = fs::write(log, &text);
     }
-    Output { code, text, timed_out }
+    Output {
+        code,
+        text,
+        timed_out,
+    }
 }
 
 /// The last `n` characters of a string, on a char boundary.

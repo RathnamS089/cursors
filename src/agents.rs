@@ -2,7 +2,7 @@
 //! Claude Code (Claude subscription), Codex (ChatGPT plan), Antigravity `agy` (Google account).
 
 use crate::trace::Tracer;
-use crate::util::{agent_env, find_on_path, run, run_lines, sub_dir, Output};
+use crate::util::{agent_env, find_on_path, run, sub_dir, Output};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -307,7 +307,18 @@ pub fn run_agent(agent: &str, access: Access, cwd: &Path, prompt: &str, image: O
 }
 
 /// Like `run_agent`, calling `on_status` with short human-readable progress strings as JSON events arrive.
-pub fn run_agent_stream(agent: &str, access: Access, cwd: &Path, prompt: &str, image: Option<&Path>, gemini_model: &str, log_name: &str, trace: Option<(&str, &str)>, opts: &RunOpts, on_status: &mut dyn FnMut(&str)) -> Output {
+pub fn run_agent_stream(
+    agent: &str,
+    access: Access,
+    cwd: &Path,
+    prompt: &str,
+    image: Option<&Path>,
+    gemini_model: &str,
+    log_name: &str,
+    trace: Option<(&str, &str)>,
+    opts: &RunOpts,
+    on_status: &mut dyn FnMut(&str),
+) -> Output {
     // Deep on Gemini: the high-effort variant of the same model family.
     let deep_model;
     let gemini_model = if opts.deep && gemini_model.starts_with("gemini-4-neon-") {
@@ -316,7 +327,11 @@ pub fn run_agent_stream(agent: &str, access: Access, cwd: &Path, prompt: &str, i
     } else {
         gemini_model
     };
-    let mut dirs: Vec<String> = image.and_then(|i| i.parent()).map(|p| p.to_string_lossy().to_string()).into_iter().collect();
+    let mut dirs: Vec<String> = image
+        .and_then(|i| i.parent())
+        .map(|p| p.to_string_lossy().to_string())
+        .into_iter()
+        .collect();
     for d in &opts.dirs {
         if !dirs.contains(d) {
             dirs.push(d.clone());
@@ -325,18 +340,53 @@ pub fn run_agent_stream(agent: &str, access: Access, cwd: &Path, prompt: &str, i
     let log = sub_dir("runs").join(format!("{log_name}.log"));
     let reply_file = sub_dir("runs").join(format!("{log_name}.reply"));
     let bin = cli_path(agent).unwrap_or_else(|| PathBuf::from(cli(agent)));
+    let started = std::time::Instant::now();
+    let budget = Duration::from_secs(opts.timeout_secs.unwrap_or(20 * 60));
+    if access == Access::Read && opts.fast && !opts.web && dirs.is_empty() && image.is_none() && trace.is_none()
+    {
+        if let Some(out) = crate::warm::try_read(&bin, agent, cwd, prompt, budget, on_status) {
+            return out;
+        }
+        if crate::runtime::cancelled() || started.elapsed() >= budget {
+            return Output {
+                code: -1,
+                text: "cancelled or timed out".into(),
+                timed_out: true,
+            };
+        }
+        on_status("fallback");
+    }
     let mut c = Command::new(bin);
     c.current_dir(cwd);
     agent_env(&mut c);
     match agent {
         "claude" => {
-            c.args(["-p", prompt, "--output-format", "stream-json", "--verbose", "--setting-sources", ""]);
+            c.args([
+                "-p",
+                prompt,
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--setting-sources",
+                "",
+            ]);
             let mut allowed: Vec<&str> = if access == Access::Edit {
                 c.args(["--permission-mode", "acceptEdits"]);
                 if opts.fast {
                     vec!["Read", "Edit", "Write", "Glob", "Grep"]
                 } else {
-                    vec!["Read", "Edit", "Write", "Glob", "Grep", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(npm test:*)", "Bash(npm run:*)"]
+                    vec![
+                        "Read",
+                        "Edit",
+                        "Write",
+                        "Glob",
+                        "Grep",
+                        "Bash(git status:*)",
+                        "Bash(git diff:*)",
+                        "Bash(ls:*)",
+                        "Bash(npm test:*)",
+                        "Bash(npm run:*)",
+                    ]
                 }
             } else {
                 c.args(["--permission-mode", "plan"]);
@@ -365,8 +415,25 @@ pub fn run_agent_stream(agent: &str, access: Access, cwd: &Path, prompt: &str, i
             c.args(codex_args(access, cwd, &reply_file, prompt, image, opts));
         }
         _ => {
-            let gemini_model = if opts.fast { "gemini-4-hydrogen-low" } else { gemini_model };
-            c.args(["-p", prompt, "--output-format", "stream-json", "--model", gemini_model, "--mode", if access == Access::Edit { "accept-edits" } else { "plan" }]);
+            let gemini_model = if opts.fast {
+                "gemini-4-hydrogen-low"
+            } else {
+                gemini_model
+            };
+            c.args([
+                "-p",
+                prompt,
+                "--output-format",
+                "stream-json",
+                "--model",
+                gemini_model,
+                "--mode",
+                if access == Access::Edit {
+                    "accept-edits"
+                } else {
+                    "plan"
+                },
+            ]);
             if opts.fast {
                 c.args(["--effort", "low"]);
             }
@@ -379,10 +446,19 @@ pub fn run_agent_stream(agent: &str, access: Access, cwd: &Path, prompt: &str, i
     let _ = std::fs::remove_file(&reply_file);
     let (job, parent) = trace.unwrap_or(("", ""));
     let mut tracer = Tracer::new(job, parent, agent);
-    let timeout = Duration::from_secs(opts.timeout_secs.unwrap_or(20 * 60));
+    let timeout = budget.saturating_sub(started.elapsed());
     let mut last_status = "starting…".to_string();
     on_status(&last_status);
-    let mut out = run_lines(c, timeout, Some(&log), &mut |l| {
+    let mut first = true;
+    let mut out = crate::util::run_observed(c, timeout, Some(&log), &mut |line| {
+        let Some(l) = line else {
+            on_status("started");
+            return;
+        };
+        if first {
+            on_status("active");
+            first = false;
+        }
         tracer.line(l);
         if let Some(st) = live_status(agent, l) {
             if st != last_status {
@@ -396,7 +472,17 @@ pub fn run_agent_stream(agent: &str, access: Access, cwd: &Path, prompt: &str, i
         out.text = r;
     } else {
         // No final answer in the event stream: keep what is not a JSON event (errors, notes).
-        out.text = out.text.lines().filter(|l| !l.trim_start().starts_with('{')).collect::<Vec<_>>().join("\n");
+        if serde_json::from_str::<serde_json::Value>(&out.text)
+            .ok()
+            .is_none_or(|v| v.get("intent").is_none())
+        {
+            out.text = out
+                .text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with('{'))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
     }
     if let Ok(reply) = std::fs::read_to_string(&reply_file) {
         if !reply.trim().is_empty() {
