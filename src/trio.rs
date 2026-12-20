@@ -6,8 +6,10 @@
 //! and argument. Its tail is put straight into each agent's prompt, so they look things up
 //! from what they decided before without a file search.
 
-use crate::agents::{label, run_agent_stream, Access, RunOpts, AGENTS, DEFAULT_GEMINI_MODELS};
+use crate::agents::{label, run_agent_stream_cancellable, Access, RunOpts, AGENTS, DEFAULT_GEMINI_MODELS};
+use crate::ledger::{self, LedgerEvent};
 use crate::memory::{self, RankedPick};
+use crate::util::{fnv1a_hex, new_id, CancelToken};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -171,46 +173,120 @@ enum StreamMsg {
     Done(String, Option<(usize, String, u32, Option<String>)>, String),
 }
 
+fn quorum_grace_duration() -> Duration {
+    let ms = std::env::var("HALO_QUORUM_GRACE_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    Duration::from_millis(ms)
+}
+
+fn trio_timeout_secs() -> u64 {
+    std::env::var("HALO_TRIO_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v >= 5)
+        .unwrap_or(30)
+}
+
 /// Ask all three at once; whoever answers within the time limit votes.
 pub fn vote(a: Ask) -> Value {
     vote_stream(a, |_| {})
 }
 
 /// Like `vote`, invoking `on_event` immediately as each agent reports status, votes, or errors.
-pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
+/// Runs on Lane 0 (zero tools, zero worktrees, warm persistent sessions with CLI fallback) and
+/// cancels/kills losing straggler subprocesses immediately upon 2/3 quorum or wall deadline.
+pub fn vote_stream<F: FnMut(&Value)>(a: Ask, on_event: F) -> Value {
+    let agent_timeout = trio_timeout_secs();
+    let wall_timeout = Duration::from_secs(agent_timeout + 2);
+    vote_stream_with_runner(
+        a,
+        wall_timeout,
+        on_event,
+        move |agent, repo, prompt, cancel, on_status| {
+            let opts = RunOpts {
+                fast: true,
+                no_tools: true,
+                timeout_secs: Some(agent_timeout),
+                // Choice votes are single-turn; consume a clean standby process and recycle cleanly.
+                session_key: None,
+                ..Default::default()
+            };
+            let out = run_agent_stream_cancellable(
+                agent,
+                Access::Read,
+                repo,
+                prompt,
+                None,
+                DEFAULT_GEMINI_MODELS[0],
+                &format!("trio-{agent}-{}", new_id()),
+                None,
+                &opts,
+                Some(cancel),
+                on_status,
+            );
+            (out.text, out.cancelled)
+        },
+    )
+}
+
+fn vote_stream_with_runner<F, R>(a: Ask, wall_timeout: Duration, mut on_event: F, runner: R) -> Value
+where
+    F: FnMut(&Value),
+    R: Fn(&str, &Path, &str, &CancelToken, &mut dyn FnMut(&str)) -> (String, bool) + Send + Sync + 'static,
+{
+    let started = Instant::now();
     let repo = repo_dir(&a.repo);
     let n = a.options.len();
+    let run_id = format!("trio-{}", new_id());
+    let task_hash = fnv1a_hex(format!("{}|{}", a.question, a.options.join("|")).as_bytes());
+    ledger::append(
+        &repo,
+        &run_id,
+        LedgerEvent::RunStarted {
+            run_type: "trio".into(),
+            lane: "lane0_vote".into(),
+            coordinator: "local".into(),
+            repo_tree_oid: String::new(),
+            task_hash,
+        },
+    );
+
     let (tx, rx) = mpsc::channel::<StreamMsg>();
+    let cancel = CancelToken::new();
+    let runner = std::sync::Arc::new(runner);
+    let mut handles = Vec::with_capacity(AGENTS.len());
+
     for agent in AGENTS {
         let tx = tx.clone();
         let p = prompt(&a, agent, &repo);
-        let repo = repo.clone();
-        std::thread::spawn(move || {
-            let opts = RunOpts { fast: true, timeout_secs: Some(120), ..Default::default() };
+        let repo_cloned = repo.clone();
+        let cancel_worker = cancel.clone();
+        let runner_worker = runner.clone();
+        let handle = std::thread::spawn(move || {
             let tx_st = tx.clone();
-            let out = run_agent_stream(
-                agent,
-                Access::Read,
-                &repo,
-                &p,
-                None,
-                DEFAULT_GEMINI_MODELS[0],
-                &format!("trio-{agent}-{}", crate::util::new_id()),
-                None,
-                &opts,
-                &mut |st| {
+            let (text, cancelled) = runner_worker(agent, &repo_cloned, &p, &cancel_worker, &mut |st| {
+                if !cancel_worker.is_cancelled() {
                     let _ = tx_st.send(StreamMsg::Status(agent.to_string(), st.to_string()));
-                },
-            );
-            let _ = tx.send(StreamMsg::Done(agent.to_string(), parse_rich(&out.text, n), out.text));
+                }
+            });
+            if cancelled || cancel_worker.is_cancelled() {
+                return;
+            }
+            let _ = tx.send(StreamMsg::Done(agent.to_string(), parse_rich(&text, n), text));
         });
+        handles.push(handle);
     }
     drop(tx);
-    let mut deadline = Instant::now() + Duration::from_secs(75);
+
+    let mut deadline = Instant::now() + wall_timeout;
     let mut votes = vec![];
     let mut errors = vec![];
     let mut by_opt: HashMap<usize, (Vec<String>, f64)> = HashMap::new();
     let mut quorum_shortened = false;
+    let grace = quorum_grace_duration();
+
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         match rx.recv_timeout(left) {
             Ok(StreamMsg::Status(agent, status)) => {
@@ -226,10 +302,16 @@ pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
                 let ev = json!({ "event": "vote", "agent": agent, "pick": pick, "why": why, "confidence": conf });
                 on_event(&ev);
                 votes.push(json!({ "agent": agent, "pick": pick, "why": why, "confidence": conf }));
+                // Early 2/3 majority quorum: 3rd vote cannot overturn a 2-vote majority.
+                // Cancel straggler immediately (0ms grace by default) instead of stalling 6s or 120s!
                 if !quorum_shortened && votes.len() >= 2 && (votes.len() + errors.len()) < AGENTS.len() {
                     if by_opt.values().any(|(a, _)| a.len() >= 2) {
                         quorum_shortened = true;
-                        let early = Instant::now() + Duration::from_secs(6);
+                        if grace.is_zero() {
+                            cancel.cancel();
+                            break;
+                        }
+                        let early = Instant::now() + grace;
                         if early < deadline {
                             deadline = early;
                         }
@@ -250,6 +332,14 @@ pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
             }
             Err(_) => break,
         }
+    }
+
+    // Cancel any remaining in-flight worker immediately and join all threads before returning
+    // so ZERO orphaned subprocesses or late memory writes can outlive `vote_stream`.
+    cancel.cancel();
+    drop(rx);
+    for h in handles {
+        let _ = h.join();
     }
 
     // Build Top-K ranked options (by vote count, then mean confidence).
@@ -273,6 +363,7 @@ pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
             .then(y.score.partial_cmp(&x.score).unwrap_or(std::cmp::Ordering::Equal))
     });
     let winner = top_k.first().map(|r| r.option);
+    let agreed_votes = top_k.first().map(|r| r.votes).unwrap_or(0);
     if !top_k.is_empty() {
         let summary = top_k
             .first()
@@ -280,6 +371,17 @@ pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
             .unwrap_or_default();
         memory::record_decision(&repo, &a.question, &a.question, top_k.clone(), winner, &summary);
     }
+
+    ledger::append(
+        &repo,
+        &run_id,
+        LedgerEvent::RunFinished {
+            accepted: agreed_votes >= 2,
+            agreed_votes,
+            winner: winner.map(|w| w.to_string()),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        },
+    );
 
     // Log to the shared notebook.
     let round = if a.prior.is_empty() { 1 } else { 2 };
@@ -299,7 +401,13 @@ pub fn vote_stream<F: FnMut(&Value)>(a: Ask, mut on_event: F) -> Value {
         md.push_str(&format!("- {} gave no pick\n", label(e["agent"].as_str().unwrap_or(""))));
     }
     append(&repo, &md);
-    json!({ "votes": votes, "errors": errors, "top_k": top_k, "handoff": handoff_path(&repo) })
+    json!({
+        "votes": votes,
+        "errors": errors,
+        "top_k": top_k,
+        "handoff": handoff_path(&repo),
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+    })
 }
 
 /// Record the final outcome (picked, skipped for the person, …).
@@ -340,5 +448,59 @@ mod tests {
         assert!(p.contains("Claude picked 1: fast"));
         assert!(p.contains("Codex picked 2: persistent"));
         assert!(p.contains("Do not edit files or run commands"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn early_quorum_cancels_straggler_subprocess_with_zero_orphans() {
+        let dir = std::env::temp_dir().join(format!("halo-trio-quorum-{}-{}", std::process::id(), crate::util::now_ms()));
+        let _ = std::fs::create_dir_all(&dir);
+        let pid_file = dir.join("straggler.pid");
+        let pid_file_bg = pid_file.clone();
+
+        let ask = Ask {
+            question: "Pick storage?".into(),
+            options: vec!["WAL".into(), "JSON".into()],
+            repo: dir.to_string_lossy().into_owned(),
+            app: "VS Code".into(),
+            prior: vec![],
+        };
+
+        let t0 = Instant::now();
+        let res = vote_stream_with_runner(
+            ask,
+            Duration::from_secs(20),
+            |_| {},
+            move |agent, _repo, _prompt, cancel, _on_status| {
+                if agent == "claude" || agent == "codex" {
+                    // Let the slow agent start first so we prove real subprocess termination.
+                    std::thread::sleep(Duration::from_millis(120));
+                    ("PICK: 1\nWHY: durable\nCONFIDENCE: 90".into(), false)
+                } else {
+                    let script = format!("sleep 60 & echo $! > \"{}\"; wait", pid_file_bg.display());
+                    let mut cmd = std::process::Command::new("/bin/sh");
+                    cmd.args(["-c", &script]);
+                    let out = crate::util::run_lines_cancellable(cmd, Duration::from_secs(30), None, Some(cancel), &mut |_| {});
+                    (out.text, out.cancelled)
+                }
+            },
+        );
+
+        let elapsed = t0.elapsed();
+        assert!(elapsed < Duration::from_secs(3), "expected immediate quorum cancel (<3s), took {elapsed:?}");
+        assert_eq!(res["top_k"][0]["option"], 1);
+        assert_eq!(res["top_k"][0]["votes"], 2);
+
+        if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = raw.trim().parse::<i32>() {
+                std::thread::sleep(Duration::from_millis(50));
+                extern "C" {
+                    fn kill(pid: i32, sig: i32) -> i32;
+                }
+                let alive = unsafe { kill(pid, 0) } == 0;
+                assert!(!alive, "straggler PID {pid} leaked as orphan after trio 2/3 quorum!");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

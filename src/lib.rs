@@ -4,8 +4,11 @@
 
 pub mod agents;
 pub mod consensus;
+pub mod coordinator;
 pub mod freefall;
 pub mod git;
+pub mod harness;
+pub mod ledger;
 pub mod memory;
 pub mod swarm;
 pub mod trace;
