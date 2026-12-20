@@ -2,8 +2,8 @@
 //! Claude Code (Claude subscription), Codex (ChatGPT plan), Antigravity `agy` (Google account).
 
 use crate::trace::Tracer;
-use crate::util::{agent_env, run, run_lines, sub_dir, Output};
-use std::path::Path;
+use crate::util::{agent_env, find_on_path, run, run_lines, sub_dir, Output};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -68,20 +68,21 @@ pub struct RunOpts {
     pub timeout_secs: Option<u64>,
 }
 
+fn cli_path(agent: &str) -> Option<PathBuf> {
+    find_on_path(cli(agent))
+}
+
 /// "ready", "signin" or "missing". Requires OAuth sign-in (never accepts API key auth).
 pub fn sign_in_state(agent: &str) -> &'static str {
-    let mut which = Command::new("/usr/bin/which");
-    which.arg(cli(agent));
-    agent_env(&mut which);
-    if !which.output().map(|o| o.status.success()).unwrap_or(false) {
+    let Some(bin) = cli_path(agent) else {
         return "missing";
-    }
+    };
     let (args, ok): (&[&str], &str) = match agent {
         "claude" => (&["auth", "status"], "\"loggedIn\": true"),
         "codex" => (&["login", "status"], "Logged in"),
         _ => return "ready", // agy has no status command; it uses Google OAuth
     };
-    let mut c = Command::new(cli(agent));
+    let mut c = Command::new(bin);
     c.args(args);
     agent_env(&mut c);
     let out = run(c, Duration::from_secs(20), None);
@@ -98,10 +99,21 @@ pub fn sign_in_state(agent: &str) -> &'static str {
 
 /// The Terminal command that signs an agent in through its own browser OAuth login (no API key).
 pub fn login_command(agent: &str) -> &'static str {
-    match agent {
-        "claude" => "env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL claude auth login",
-        "codex" => "codex login",
-        _ => "agy login",
+    #[cfg(windows)]
+    {
+        match agent {
+            "claude" => "claude auth login",
+            "codex" => "codex login",
+            _ => "agy login",
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match agent {
+            "claude" => "env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL claude auth login",
+            "codex" => "codex login",
+            _ => "agy login",
+        }
     }
 }
 
@@ -152,7 +164,18 @@ fn live_status(agent: &str, line: &str) -> Option<String> {
             let item = &v["item"];
             match (v["type"].as_str(), item["type"].as_str()) {
                 (Some("thread.started"), _) | (Some("turn.started"), _) => Some("analyzing…".into()),
-                (Some("item.started"), Some("command_execution")) => Some("checking repo…".into()),
+                (Some("item.started"), Some("command_execution")) => {
+                    let cmd = item["command"].as_str().unwrap_or("").to_lowercase();
+                    if cmd.contains("rg ") || cmd.contains("grep") || cmd.contains("find ") {
+                        Some("searching…".into())
+                    } else if cmd.contains("cat ") || cmd.contains("sed ") || cmd.contains("head ") || cmd.contains("tail ") || cmd.contains("nl ") {
+                        Some("reading…".into())
+                    } else if cmd.contains("cargo ") || cmd.contains("npm ") || cmd.contains("pytest") {
+                        Some("testing…".into())
+                    } else {
+                        Some("inspecting…".into())
+                    }
+                }
                 (Some("item.started"), Some("file_change")) => {
                     let f = item["changes"]
                         .as_array()
@@ -162,6 +185,17 @@ fn live_status(agent: &str, line: &str) -> Option<String> {
                     Some(match f {
                         Some(name) => format!("editing {name}"),
                         None => "editing…".into(),
+                    })
+                }
+                (Some("item.completed"), Some("file_change")) => {
+                    let f = item["changes"]
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(|c| c["path"].as_str())
+                        .map(fname);
+                    Some(match f {
+                        Some(name) => format!("patched {name}"),
+                        None => "patched…".into(),
                     })
                 }
                 (Some("item.started"), Some("reasoning")) => Some("reasoning…".into()),
@@ -209,6 +243,62 @@ fn live_status(agent: &str, line: &str) -> Option<String> {
     }
 }
 
+/// Build the Codex `exec` CLI arguments:
+/// - `--ephemeral`: skips disk session persistence overhead
+/// - `--ignore-user-config` + `--ignore-rules`: skips user MCP servers, hooks, and execpolicy startup
+///   while preserving OAuth auth from `CODEX_HOME`
+/// - `-c approval_policy="never"`: prevents non-interactive approval rejections inside isolated worktrees
+///   (sandboxed strictly by `-s workspace-write` or `-s read-only`)
+pub(crate) fn codex_args(
+    access: Access,
+    cwd: &Path,
+    reply_file: &Path,
+    prompt: &str,
+    image: Option<&Path>,
+    opts: &RunOpts,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "exec".into(),
+        "--json".into(),
+        "--ephemeral".into(),
+        "--ignore-user-config".into(),
+        "--ignore-rules".into(),
+        "--skip-git-repo-check".into(),
+        "-s".into(),
+        if access == Access::Edit { "workspace-write" } else { "read-only" }.into(),
+        "-c".into(),
+        "approval_policy=\"never\"".into(),
+        "-C".into(),
+        cwd.to_string_lossy().into_owned(),
+    ];
+    if let Ok(model) = std::env::var("HALO_CODEX_MODEL") {
+        let m = model.trim();
+        if !m.is_empty() {
+            args.push("-m".into());
+            args.push(m.to_string());
+        }
+    }
+    if opts.deep {
+        args.push("-c".into());
+        args.push("model_reasoning_effort=\"high\"".into());
+    } else if opts.fast {
+        args.push("-c".into());
+        args.push("model_reasoning_effort=\"low\"".into());
+    }
+    if let Some(i) = image {
+        args.push("-i".into());
+        args.push(i.to_string_lossy().into_owned());
+    }
+    for i in &opts.images {
+        args.push("-i".into());
+        args.push(i.clone());
+    }
+    args.push("-o".into());
+    args.push(reply_file.to_string_lossy().into_owned());
+    args.push(prompt.to_string());
+    args
+}
+
 /// Run one agent headlessly in `cwd` with `prompt`. A screenshot goes in as an image (Codex)
 /// or as a readable folder (Claude, Gemini), and the prompt names its path.
 /// Every CLI prints JSON events; with `trace` = (job, span) they become child spans of that span.
@@ -234,7 +324,8 @@ pub fn run_agent_stream(agent: &str, access: Access, cwd: &Path, prompt: &str, i
     }
     let log = sub_dir("runs").join(format!("{log_name}.log"));
     let reply_file = sub_dir("runs").join(format!("{log_name}.reply"));
-    let mut c = Command::new(cli(agent));
+    let bin = cli_path(agent).unwrap_or_else(|| PathBuf::from(cli(agent)));
+    let mut c = Command::new(bin);
     c.current_dir(cwd);
     agent_env(&mut c);
     match agent {
@@ -271,20 +362,7 @@ pub fn run_agent_stream(agent: &str, access: Access, cwd: &Path, prompt: &str, i
             }
         }
         "codex" => {
-            c.args(["exec", "--json", "--skip-git-repo-check", "-s", if access == Access::Edit { "workspace-write" } else { "read-only" }]);
-            c.arg("-C").arg(cwd);
-            if opts.deep {
-                c.args(["-c", "model_reasoning_effort=\"high\""]);
-            } else if opts.fast {
-                c.args(["-c", "model_reasoning_effort=\"low\""]);
-            }
-            if let Some(i) = image {
-                c.arg("-i").arg(i);
-            }
-            for i in &opts.images {
-                c.arg("-i").arg(i);
-            }
-            c.arg("-o").arg(&reply_file).arg(prompt);
+            c.args(codex_args(access, cwd, &reply_file, prompt, image, opts));
         }
         _ => {
             let gemini_model = if opts.fast { "gemini-4-hydrogen-low" } else { gemini_model };
@@ -329,4 +407,44 @@ pub fn run_agent_stream(agent: &str, access: Access, cwd: &Path, prompt: &str, i
         out.text = format!("Stopped after {}s.\n{}", timeout.as_secs(), out.text);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_fast_args_disable_approvals_and_slow_user_config() {
+        let opts = RunOpts { fast: true, ..Default::default() };
+        let args = codex_args(
+            Access::Edit,
+            Path::new("/tmp/wt"),
+            Path::new("/tmp/out.reply"),
+            "fix bug",
+            None,
+            &opts,
+        );
+        assert!(args.contains(&"--ephemeral".to_string()));
+        assert!(args.contains(&"--ignore-user-config".to_string()));
+        assert!(args.contains(&"--ignore-rules".to_string()));
+        assert!(args.contains(&"approval_policy=\"never\"".to_string()));
+        assert!(args.contains(&"model_reasoning_effort=\"low\"".to_string()));
+        assert!(args.contains(&"workspace-write".to_string()));
+        assert_eq!(args.last().map(|s| s.as_str()), Some("fix bug"));
+    }
+
+    #[test]
+    fn codex_read_mode_uses_readonly_sandbox() {
+        let opts = RunOpts { fast: true, ..Default::default() };
+        let args = codex_args(
+            Access::Read,
+            Path::new("/tmp/wt"),
+            Path::new("/tmp/out.reply"),
+            "vote",
+            None,
+            &opts,
+        );
+        assert!(args.contains(&"read-only".to_string()));
+        assert!(args.contains(&"approval_policy=\"never\"".to_string()));
+    }
 }

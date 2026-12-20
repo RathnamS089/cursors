@@ -1,4 +1,5 @@
 /target
 /build
+/dist
 /.halo
 .DS_Store

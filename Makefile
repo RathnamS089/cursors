@@ -9,7 +9,7 @@ CORE := target/release/libfixcore.a
 SIGN_ID ?= $(shell security find-identity -v -p codesigning 2>/dev/null | grep -m1 -E '"(Apple Development|Developer ID Application|Halo Dev)' | awk '{print $$2}')
 FRAMEWORKS := -framework Cocoa -framework QuartzCore -framework Speech -framework AVFoundation -framework Carbon
 
-.PHONY: app core freefall install run test selftest clean
+.PHONY: app core freefall install run test selftest release clean
 
 app: $(APP)
 
@@ -38,9 +38,14 @@ run: install
 
 selftest: app
 	"$(APP)/Contents/MacOS/Halo" --self-test
+	$(CARGO) run --release --bin halo -- --self-test
 
 test: selftest
 	$(CARGO) test --release
 
+release:
+	chmod +x scripts/package-release.sh
+	./scripts/package-release.sh
+
 clean:
-	rm -rf build target
+	rm -rf build dist target

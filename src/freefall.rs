@@ -1,7 +1,7 @@
 //! Screen capture through Freefall's MCP server (`freefall mcp`, stdio), with macOS
 //! `screencapture` as the fallback when Freefall is not installed or does not answer.
 
-use crate::util::{home, sub_dir};
+use crate::util::{find_on_path, hide_console, home, sub_dir};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -17,22 +17,33 @@ pub fn freefall_bin() -> Option<PathBuf> {
             candidates.push(PathBuf::from(explicit.trim()));
         }
     }
+    let venv_rel = if cfg!(windows) {
+        "freefall/.venv/Scripts/freefall.exe"
+    } else {
+        "freefall/.venv/bin/freefall"
+    };
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("freefall/.venv/bin/freefall"));
+        candidates.push(cwd.join(venv_rel));
     }
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors().take(6) {
-            candidates.push(anc.join("freefall/.venv/bin/freefall"));
+            candidates.push(anc.join(venv_rel));
         }
     }
     candidates.extend([
-        home().join("Agent-dock/halo/freefall/.venv/bin/freefall"),
-        home().join("cursors/freefall/.venv/bin/freefall"),
-        home().join("freefall/.venv/bin/freefall"),
-        home().join(".local/bin/freefall"),
+        home().join("Agent-dock/halo").join(venv_rel),
+        home().join("cursors").join(venv_rel),
+        home().join(venv_rel),
+        home().join(".local/bin").join(if cfg!(windows) { "freefall.exe" } else { "freefall" }),
+    ]);
+    #[cfg(not(windows))]
+    candidates.extend([
         PathBuf::from("/opt/homebrew/bin/freefall"),
         PathBuf::from("/usr/local/bin/freefall"),
     ]);
+    if let Some(p) = find_on_path("freefall") {
+        candidates.push(p);
+    }
     candidates.into_iter().find(|p| p.exists())
 }
 
@@ -46,7 +57,9 @@ pub fn status_json() -> Value {
 
 /// Ask Freefall for its latest frame with the `freefall_observe` tool.
 fn observe(bin: &PathBuf, out_base: &PathBuf, timeout: Duration) -> Result<PathBuf, String> {
-    let mut child = Command::new(bin)
+    let mut cmd = Command::new(bin);
+    hide_console(&mut cmd);
+    let mut child = cmd
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -112,11 +125,18 @@ pub fn capture(id: &str) -> Result<(PathBuf, &'static str), String> {
             return Ok((p, "freefall"));
         }
     }
-    let file = base.with_extension("png");
-    let ok = Command::new("/usr/sbin/screencapture").args(["-x", "-m", "-t", "png"]).arg(&file).status();
-    match ok {
-        Ok(s) if s.success() && file.exists() => Ok((file, "screencapture")),
-        _ => Err("Could not capture the screen. Allow Halo in System Settings > Privacy & Security > Screen Recording.".into()),
+    #[cfg(target_os = "macos")]
+    {
+        let file = base.with_extension("png");
+        let ok = Command::new("/usr/sbin/screencapture").args(["-x", "-m", "-t", "png"]).arg(&file).status();
+        match ok {
+            Ok(s) if s.success() && file.exists() => Ok((file, "screencapture")),
+            _ => Err("Could not capture the screen. Allow Halo in System Settings > Privacy & Security > Screen Recording.".into()),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Screen capture requires Freefall MCP on this platform.".into())
     }
 }
 
@@ -132,7 +152,9 @@ pub struct Mcp {
 impl Mcp {
     pub fn start() -> Result<Mcp, String> {
         let bin = freefall_bin().ok_or("Freefall isn't installed, so I can't see the screen or type for you.")?;
-        let mut child = Command::new(bin)
+        let mut cmd = Command::new(bin);
+        hide_console(&mut cmd);
+        let mut child = cmd
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -157,9 +179,27 @@ impl Mcp {
         Ok(m)
     }
 
-    /// Whether the `freefall mcp` process still runs (signal 0 checks without touching it).
+    /// Whether the `freefall mcp` process still runs.
     pub fn pid_alive(&self) -> bool {
-        Command::new("/bin/kill").args(["-0", &self.child.id().to_string()]).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+        #[cfg(unix)]
+        {
+            Command::new("/bin/kill")
+                .args(["-0", &self.child.id().to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+        #[cfg(windows)]
+        {
+            let mut cmd = Command::new("tasklist");
+            hide_console(&mut cmd);
+            let pid = self.child.id().to_string();
+            cmd.args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid))
+                .unwrap_or(false)
+        }
     }
 
     fn send(&mut self, v: Value) -> Result<(), String> {

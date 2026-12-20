@@ -9,7 +9,22 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+    #[cfg(windows)]
+    {
+        if let Ok(p) = std::env::var("USERPROFILE") {
+            if !p.is_empty() {
+                return PathBuf::from(p);
+            }
+        }
+        if let (Ok(d), Ok(p)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
+            if !d.is_empty() || !p.is_empty() {
+                return PathBuf::from(format!("{d}{p}"));
+            }
+        }
+    }
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| {
+        if cfg!(windows) { "C:\\".into() } else { "/".into() }
+    }))
 }
 
 /// ~/.halo (override with HALO_HOME, or the older FIX_THIS_HOME): config, screenshots, run
@@ -54,15 +69,96 @@ pub fn sub_dir(name: &str) -> PathBuf {
     d
 }
 
-/// A GUI app starts with a bare PATH, and the agent CLIs live in ~/.local/bin and Homebrew.
+/// Build the augmented PATH string used for spawning agent CLIs (GUI apps start with a bare PATH).
+pub fn agent_path() -> String {
+    let existing = std::env::var("PATH").unwrap_or_default();
+    #[cfg(windows)]
+    {
+        let h = home();
+        let mut dirs: Vec<PathBuf> = vec![
+            h.join(".local").join("bin"),
+            h.join(".cargo").join("bin"),
+        ];
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(&local).join("Programs").join("Git").join("cmd"));
+            dirs.push(PathBuf::from(&local).join("Microsoft").join("WinGet").join("Links"));
+        }
+        dirs.push(PathBuf::from(r"C:\Program Files\Git\cmd"));
+        let mut all: Vec<PathBuf> = dirs;
+        for p in std::env::split_paths(&existing) {
+            if !all.contains(&p) {
+                all.push(p);
+            }
+        }
+        std::env::join_paths(all)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or(existing)
+    }
+    #[cfg(not(windows))]
+    {
+        let base = format!(
+            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            home().display()
+        );
+        if existing.is_empty() {
+            base
+        } else {
+            format!("{base}:{existing}")
+        }
+    }
+}
+
+/// Pure-Rust cross-platform executable lookup across `agent_path()` (handles `.exe`/`.cmd`/`.bat` on Windows).
+pub fn find_on_path(bin: &str) -> Option<PathBuf> {
+    let p = Path::new(bin);
+    if p.is_absolute() && p.is_file() {
+        return Some(p.to_path_buf());
+    }
+    let path_str = agent_path();
+    #[cfg(windows)]
+    let exts: &[&str] = if p.extension().is_some() {
+        &[""]
+    } else {
+        &["exe", "cmd", "bat", "com", ""]
+    };
+    #[cfg(not(windows))]
+    let exts: &[&str] = &[""];
+
+    for dir in std::env::split_paths(&path_str) {
+        for ext in exts {
+            let cand = if ext.is_empty() {
+                dir.join(bin)
+            } else {
+                dir.join(format!("{bin}.{ext}"))
+            };
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Prevent console window flashing when spawning child processes from a Windows GUI app.
+pub fn hide_console(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// A GUI app starts with a bare PATH, and the agent CLIs live in ~/.local/bin and Homebrew (or npm/WinGet on Windows).
 /// All API keys and proxy overrides are removed so every CLI uses its own OAuth sign-in
 /// (Claude, ChatGPT, Google), never a paid API key.
 pub fn agent_env(cmd: &mut Command) -> &mut Command {
-    let path = format!(
-        "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-        home().display()
-    );
-    cmd.env("PATH", path);
+    cmd.env("PATH", agent_path());
+    hide_console(cmd);
     for k in [
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
@@ -71,12 +167,37 @@ pub fn agent_env(cmd: &mut Command) -> &mut Command {
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
         "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
     ] {
         cmd.env_remove(k);
     }
     cmd
+}
+
+/// Pure-Rust `YYYY-MM-DD HH:MM` UTC timestamp (zero external `/bin/date` subprocess, cross-platform).
+pub fn utc_timestamp_hm() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}Z")
 }
 
 pub fn now_ms() -> u128 {
@@ -102,6 +223,7 @@ pub fn run(cmd: Command, timeout: Duration, log: Option<&Path>) -> Output {
 
 /// Like `run`, and calls `on_line` with each line of stdout as it arrives.
 pub fn run_lines(mut cmd: Command, timeout: Duration, log: Option<&Path>, on_line: &mut dyn FnMut(&str)) -> Output {
+    hide_console(&mut cmd);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,

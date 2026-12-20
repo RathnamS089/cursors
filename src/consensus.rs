@@ -567,7 +567,10 @@ mod tests {
         }
         let s = settle(&dir, &runs);
         assert!(s.contains("Wrote 1 spot") && s.contains("a.py:2 (Codex + Claude)"), "{s}");
-        assert_eq!(std::fs::read_to_string(dir.join("a.py")).unwrap(), "x = 1\ny = ast.literal_eval(s)\nz = 3\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.py")).unwrap().replace("\r\n", "\n"),
+            "x = 1\ny = ast.literal_eval(s)\nz = 3\n"
+        );
         let p = pointers(now_ms());
         assert!(p.iter().any(|v| v["name"] == "Codex + Claude" && v["verb"] == "agree on"), "{p:?}");
         assert!(p.iter().any(|v| v["verb"] == "writing"), "{p:?}");
