@@ -224,6 +224,10 @@ pub fn claim(repo: &Path, target: &str, agent: &str, task: &str) -> bool {
 }
 
 pub fn release_claims(repo: &Path, agent: &str) {
+    let has_any = with_store(repo, false, |st| st.claims.values().any(|c| c.agent == agent));
+    if !has_any {
+        return;
+    }
     with_store(repo, true, |st| {
         st.claims.retain(|_, c| c.agent != agent);
     });

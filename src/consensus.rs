@@ -171,6 +171,393 @@ pub fn patch(h: &Hunk) -> String {
     format!("diff --git a/{f} b/{f}\n--- a/{f}\n+++ b/{f}\n{}", h.body, f = h.file)
 }
 
+// ---------------------------------------------------------------- Diff-level consensus & Lane-1 patcher
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiffAgreement {
+    pub agrees: bool,
+    pub score: f64,
+    pub matched_hunks: usize,
+    pub total_hunks: usize,
+}
+
+/// Weighted similarity between two overlapping hunks (heavier weight on added replacement code
+/// so two conflicting fixes replacing the same buggy line never score high).
+fn weighted_hunk_sim(a: &Hunk, b: &Hunk) -> f64 {
+    if a.added.is_empty() && b.added.is_empty() {
+        return share(&a.removed, &b.removed);
+    }
+    if a.removed.is_empty() && b.removed.is_empty() {
+        return share(&a.added, &b.added);
+    }
+    0.70 * share(&a.added, &b.added) + 0.30 * share(&a.removed, &b.removed)
+}
+
+/// Compare two unified diffs at the real hunk/line level (not 1-line English summary text).
+/// Two incompatible edits to the same file/line will return `agrees: false`, whereas two
+/// semantically matching patches with different prose summaries return `agrees: true`.
+pub fn diff_agreement(diff_a: &str, diff_b: &str) -> DiffAgreement {
+    let ha = hunks(diff_a);
+    let hb = hunks(diff_b);
+    let total = ha.len().max(hb.len());
+    if ha.is_empty() || hb.is_empty() {
+        return DiffAgreement { agrees: false, score: 0.0, matched_hunks: 0, total_hunks: total };
+    }
+
+    let files_a: HashSet<&str> = ha.iter().map(|h| h.file.as_str()).collect();
+    let files_b: HashSet<&str> = hb.iter().map(|h| h.file.as_str()).collect();
+    let common_files = files_a.intersection(&files_b).count();
+    if common_files == 0 {
+        return DiffAgreement { agrees: false, score: 0.0, matched_hunks: 0, total_hunks: total };
+    }
+
+    let mut used_b = vec![false; hb.len()];
+    let mut matched = 0usize;
+    let mut sim_sum = 0.0f64;
+
+    for a in &ha {
+        let mut best: Option<(usize, f64)> = None;
+        for (j, b) in hb.iter().enumerate() {
+            if used_b[j] || !agree(a, b) {
+                continue;
+            }
+            let s = weighted_hunk_sim(a, b);
+            if best.map(|(_, bs)| s > bs).unwrap_or(true) {
+                best = Some((j, s));
+            }
+        }
+        if let Some((j, s)) = best {
+            used_b[j] = true;
+            matched += 1;
+            sim_sum += s;
+        }
+    }
+
+    let coverage = matched as f64 / total as f64;
+    let mean_sim = if matched > 0 { sim_sum / matched as f64 } else { 0.0 };
+    let file_jaccard = common_files as f64 / files_a.union(&files_b).count().max(1) as f64;
+    let score = (coverage * 0.55 + mean_sim * 0.35 + file_jaccard * 0.10).clamp(0.0, 1.0);
+    let agrees = matched > 0 && coverage >= 0.60 && mean_sim >= AGREE;
+    DiffAgreement { agrees, score, matched_hunks: matched, total_hunks: total }
+}
+
+/// Normalize whitespace/line endings to check post-patch equivalence across candidates.
+pub fn normalized_text_equal(a: &str, b: &str) -> bool {
+    let norm_all = |s: &str| -> Vec<String> {
+        s.replace("\r\n", "\n")
+            .lines()
+            .map(norm)
+            .filter(|l| !l.is_empty())
+            .collect()
+    };
+    norm_all(a) == norm_all(b)
+}
+
+/// Parse and apply structured Lane-1 `<<<SEARCH / === / >>>REPLACE` blocks (or git-conflict-style
+/// `<<<<<<< SEARCH / ======= / >>>>>>> REPLACE` blocks) in memory against `base_content`.
+/// Returns `Some(updated_content)` only if every block matches unambiguously and changes the file.
+pub fn apply_structured_patch(base_content: &str, agent_output: &str) -> Option<String> {
+    let blocks = parse_search_replace_blocks(agent_output);
+    if blocks.is_empty() {
+        return None;
+    }
+    let crlf = base_content.contains("\r\n");
+    let mut cur = base_content.replace("\r\n", "\n");
+    let had_trailing_nl = cur.ends_with('\n');
+
+    for (search_raw, replace_raw) in blocks {
+        let search = search_raw.replace("\r\n", "\n");
+        let replace = replace_raw.replace("\r\n", "\n");
+        if search.is_empty() {
+            return None;
+        }
+        // 1. Exact unique match (strictest, safest).
+        let matches: Vec<usize> = cur.match_indices(&search).map(|(i, _)| i).collect();
+        if matches.len() == 1 {
+            let pos = matches[0];
+            cur.replace_range(pos..pos + search.len(), &replace);
+            continue;
+        }
+        if matches.len() > 1 {
+            return None; // ambiguous search block
+        }
+
+        // 2. Contiguous line-trimmed unique match fallback (handles minor indentation drift).
+        let cur_lines: Vec<&str> = cur.lines().collect();
+        let search_lines: Vec<&str> = search.lines().collect();
+        if search_lines.is_empty() || search_lines.len() > cur_lines.len() {
+            return None;
+        }
+        let mut line_hits = Vec::new();
+        for start in 0..=cur_lines.len() - search_lines.len() {
+            let ok = search_lines
+                .iter()
+                .enumerate()
+                .all(|(k, sl)| cur_lines[start + k].trim() == sl.trim());
+            if ok {
+                line_hits.push(start);
+            }
+        }
+        if line_hits.len() != 1 {
+            return None;
+        }
+        let st = line_hits[0];
+        let mut next_lines: Vec<String> = Vec::with_capacity(cur_lines.len() + 8);
+        next_lines.extend(cur_lines[..st].iter().map(|s| (*s).to_string()));
+        if !replace.is_empty() {
+            next_lines.extend(replace.lines().map(String::from));
+        }
+        next_lines.extend(cur_lines[st + search_lines.len()..].iter().map(|s| (*s).to_string()));
+        cur = next_lines.join("\n");
+        if had_trailing_nl && !cur.ends_with('\n') {
+            cur.push('\n');
+        }
+    }
+
+    let normalized_base = base_content.replace("\r\n", "\n");
+    if cur == normalized_base {
+        return None;
+    }
+    if crlf {
+        Some(cur.replace('\n', "\r\n"))
+    } else {
+        Some(cur)
+    }
+}
+
+fn parse_search_replace_blocks(text: &str) -> Vec<(String, String)> {
+    let mut blocks = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        let is_start = t == "<<<SEARCH" || t == "<<<<<<< SEARCH" || t == "<<< SEARCH";
+        if !is_start {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let mut search = Vec::new();
+        let mut found_mid = false;
+        while i < lines.len() {
+            let m = lines[i].trim();
+            if m == "===" || m == "=======" {
+                found_mid = true;
+                i += 1;
+                break;
+            }
+            search.push(lines[i]);
+            i += 1;
+        }
+        if !found_mid {
+            break;
+        }
+        let mut replace = Vec::new();
+        let mut found_end = false;
+        while i < lines.len() {
+            let e = lines[i].trim();
+            if e == ">>>REPLACE" || e == ">>>>>>> REPLACE" || e == ">>> REPLACE" {
+                found_end = true;
+                i += 1;
+                break;
+            }
+            replace.push(lines[i]);
+            i += 1;
+        }
+        if found_end {
+            blocks.push((search.join("\n"), replace.join("\n")));
+        }
+    }
+    blocks
+}
+
+/// Pure-Rust minimal unified diff generator for single-file Lane-1 patches (0ms, zero subprocesses,
+/// exact `git apply` compatibility including multi-hunk edits and 3 lines of context).
+pub fn unified_diff_single_file(rel_path: &str, before: &str, after: &str) -> String {
+    let b_norm = before.replace("\r\n", "\n");
+    let a_norm = after.replace("\r\n", "\n");
+    if b_norm == a_norm {
+        return String::new();
+    }
+    let old_lines: Vec<&str> = b_norm.lines().collect();
+    let new_lines: Vec<&str> = a_norm.lines().collect();
+    let n = old_lines.len();
+    let m = new_lines.len();
+
+    // LCS DP table (fast for Lane-1 single files <= 500 lines; fallback to prefix/suffix if huge).
+    #[derive(Clone, Copy)]
+    enum Op {
+        Eq(usize, usize),
+        Del(usize),
+        Ins(usize),
+    }
+
+    let ops: Vec<Op> = if n * m <= 300_000 {
+        let cols = m + 1;
+        let mut dp = vec![0u32; (n + 1) * cols];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * cols + j] = if old_lines[i] == new_lines[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let mut seq = Vec::with_capacity(n + m);
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if old_lines[i] == new_lines[j] {
+                seq.push(Op::Eq(i, j));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                seq.push(Op::Del(i));
+                i += 1;
+            } else {
+                seq.push(Op::Ins(j));
+                j += 1;
+            }
+        }
+        while i < n {
+            seq.push(Op::Del(i));
+            i += 1;
+        }
+        while j < m {
+            seq.push(Op::Ins(j));
+            j += 1;
+        }
+        seq
+    } else {
+        let mut pref = 0;
+        while pref < n && pref < m && old_lines[pref] == new_lines[pref] {
+            pref += 1;
+        }
+        let mut o_end = n;
+        let mut n_end = m;
+        while o_end > pref && n_end > pref && old_lines[o_end - 1] == new_lines[n_end - 1] {
+            o_end -= 1;
+            n_end -= 1;
+        }
+        let mut seq = Vec::new();
+        for k in 0..pref {
+            seq.push(Op::Eq(k, k));
+        }
+        for k in pref..o_end {
+            seq.push(Op::Del(k));
+        }
+        for k in pref..n_end {
+            seq.push(Op::Ins(k));
+        }
+        for k in 0..(n - o_end) {
+            seq.push(Op::Eq(o_end + k, n_end + k));
+        }
+        seq
+    };
+
+    // Group changes into unified hunks with 3 lines of context.
+    const CTX: usize = 3;
+    let change_indices: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| match op {
+            Op::Eq(_, _) => None,
+            _ => Some(idx),
+        })
+        .collect();
+    if change_indices.is_empty() {
+        return String::new();
+    }
+
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for idx in change_indices {
+        let start = idx.saturating_sub(CTX);
+        let end = (idx + CTX + 1).min(ops.len());
+        if let Some(last) = groups.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        groups.push((start, end));
+    }
+
+    let mut out = format!("diff --git a/{rel_path} b/{rel_path}\n--- a/{rel_path}\n+++ b/{rel_path}\n");
+    let old_no_nl = !b_norm.is_empty() && !b_norm.ends_with('\n');
+    let new_no_nl = !a_norm.is_empty() && !a_norm.ends_with('\n');
+
+    for (g_start, g_end) in groups {
+        let mut old_start: Option<usize> = None;
+        let mut new_start: Option<usize> = None;
+        let mut old_count = 0usize;
+        let mut new_count = 0usize;
+        let mut body = String::new();
+        let mut o_pos = 0usize;
+        let mut n_pos = 0usize;
+        for op in &ops[..g_start] {
+            match op {
+                Op::Eq(_, _) => {
+                    o_pos += 1;
+                    n_pos += 1;
+                }
+                Op::Del(_) => o_pos += 1,
+                Op::Ins(_) => n_pos += 1,
+            }
+        }
+        for op in &ops[g_start..g_end] {
+            match *op {
+                Op::Eq(oi, ni) => {
+                    old_start.get_or_insert(oi + 1);
+                    new_start.get_or_insert(ni + 1);
+                    old_count += 1;
+                    new_count += 1;
+                    body.push(' ');
+                    body.push_str(old_lines[oi]);
+                    body.push('\n');
+                    if old_no_nl && oi + 1 == n && new_no_nl && ni + 1 == m {
+                        body.push_str("\\ No newline at end of file\n");
+                    }
+                }
+                Op::Del(oi) => {
+                    old_start.get_or_insert(oi + 1);
+                    new_start.get_or_insert(n_pos + 1);
+                    old_count += 1;
+                    body.push('-');
+                    body.push_str(old_lines[oi]);
+                    body.push('\n');
+                    if old_no_nl && oi + 1 == n {
+                        body.push_str("\\ No newline at end of file\n");
+                    }
+                }
+                Op::Ins(ni) => {
+                    old_start.get_or_insert(o_pos + 1);
+                    new_start.get_or_insert(ni + 1);
+                    new_count += 1;
+                    body.push('+');
+                    body.push_str(new_lines[ni]);
+                    body.push('\n');
+                    if new_no_nl && ni + 1 == m {
+                        body.push_str("\\ No newline at end of file\n");
+                    }
+                }
+            }
+            match *op {
+                Op::Eq(_, _) => {
+                    o_pos += 1;
+                    n_pos += 1;
+                }
+                Op::Del(_) => o_pos += 1,
+                Op::Ins(_) => n_pos += 1,
+            }
+        }
+        let os = if old_count == 0 { old_start.unwrap_or(1).saturating_sub(1) } else { old_start.unwrap_or(1) };
+        let ns = if new_count == 0 { new_start.unwrap_or(1).saturating_sub(1) } else { new_start.unwrap_or(1) };
+        out.push_str(&format!("@@ -{os},{old_count} +{ns},{new_count} @@\n"));
+        out.push_str(&body);
+    }
+    out
+}
+
 // ---------------------------------------------------------------- Events for the IDE
 
 #[derive(Clone)]
@@ -577,6 +964,91 @@ mod tests {
         for (_, wt, _) in &runs {
             let _ = std::fs::remove_dir_all(wt);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_agreement_rejects_conflicting_edits_and_accepts_equivalent_hunks() {
+        let a = d("src/lib.rs", 10, &["    a + b"], &["    a.checked_add(b).unwrap_or(i32::MAX)"]);
+        let b = d("src/lib.rs", 10, &["    a + b"], &["    a.saturating_add(b)"]);
+        let c = d("src/lib.rs", 10, &["    a + b"], &["        a.checked_add(b).unwrap_or(i32::MAX)"]);
+
+        let conflict = diff_agreement(&a, &b);
+        assert!(!conflict.agrees, "conflicting fixes on same line must not agree: {conflict:?}");
+
+        let matched = diff_agreement(&a, &c);
+        assert!(matched.agrees, "matching fixes with whitespace difference should agree: {matched:?}");
+        assert!(matched.score >= 0.85, "expected high score, got {matched:?}");
+    }
+
+    #[test]
+    fn lane1_structured_patch_and_unified_diff_pass_git_apply() {
+        let dir = std::env::temp_dir().join(format!("halo-lane1-diff-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        git::git(&dir, &["init", "-q"]).unwrap();
+        let base = "\
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn mul(a: i32, b: i32) -> i32 {
+    a * b
+}
+
+pub fn sub(a: i32, b: i32) -> i32 {
+    a - b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn basic() {
+        assert_eq!(add(1, 2), 3);
+    }
+}
+";
+        std::fs::write(dir.join("src/lib.rs"), base).unwrap();
+        git::git(&dir, &["add", "-A"]).unwrap();
+        git::git(&dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]).unwrap();
+
+        let agent_reply = "\
+PROPOSAL: Use saturating arithmetic in add and sub
+CONFIDENCE: 92
+<<<SEARCH
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+===
+pub fn add(a: i32, b: i32) -> i32 {
+    a.saturating_add(b)
+}
+>>>REPLACE
+<<<SEARCH
+pub fn sub(a: i32, b: i32) -> i32 {
+    a - b
+}
+===
+pub fn sub(a: i32, b: i32) -> i32 {
+    a.saturating_sub(b)
+}
+>>>REPLACE
+";
+        let after = apply_structured_patch(base, agent_reply).expect("structured patch applies");
+        let diff = unified_diff_single_file("src/lib.rs", base, &after);
+        assert!(diff.contains("a.saturating_add(b)"), "{diff}");
+        assert!(diff.contains("a.saturating_sub(b)"), "{diff}");
+        assert_eq!(hunks(&diff).len(), 2, "expected 2 clean hunks:\n{diff}");
+
+        let pfile = dir.join("test.patch");
+        std::fs::write(&pfile, &diff).unwrap();
+        let ps = pfile.to_string_lossy().to_string();
+        git::git(&dir, &["apply", "--check", &ps]).expect("git apply --check must succeed");
+        git::git(&dir, &["apply", &ps]).expect("git apply must succeed");
+        let disk = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+        assert_eq!(disk, after);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

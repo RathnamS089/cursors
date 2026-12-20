@@ -706,10 +706,26 @@ fn load(agent: &str, p: &Path) -> Session {
     s
 }
 
+fn canon_cached(path: &str) -> String {
+    static CANON: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let map = CANON.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = map.lock().unwrap().get(path) {
+        return hit.clone();
+    }
+    let resolved = fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| path.to_string());
+    let mut g = map.lock().unwrap();
+    if g.len() > 256 {
+        g.clear();
+    }
+    g.insert(path.to_string(), resolved.clone());
+    resolved
+}
+
 fn in_repo(cwd: &Option<String>, repo: &str) -> bool {
     let Some(c) = cwd else { return false };
-    let canon = |x: &str| fs::canonicalize(x).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| x.to_string());
-    let (c, r) = (canon(c), canon(repo));
+    let (c, r) = (canon_cached(c), canon_cached(repo));
     c == r || c.starts_with(&format!("{r}/"))
 }
 

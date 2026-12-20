@@ -7,16 +7,11 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, OnceLock};
 use std::time::Duration;
 
-pub fn freefall_bin() -> Option<PathBuf> {
+fn probe_freefall_bin() -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(explicit) = std::env::var("FREEFALL_BIN") {
-        if !explicit.trim().is_empty() {
-            candidates.push(PathBuf::from(explicit.trim()));
-        }
-    }
     let venv_rel = if cfg!(windows) {
         "freefall/.venv/Scripts/freefall.exe"
     } else {
@@ -45,6 +40,20 @@ pub fn freefall_bin() -> Option<PathBuf> {
         candidates.push(p);
     }
     candidates.into_iter().find(|p| p.exists())
+}
+
+pub fn freefall_bin() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("FREEFALL_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHED.get_or_init(probe_freefall_bin).clone()
 }
 
 /// Availability of Freefall (open-source fast device/editor control backend).
